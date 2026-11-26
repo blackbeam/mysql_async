@@ -703,4 +703,28 @@ pub mod test_misc {
     pub fn test_ssl() -> bool {
         ["true", "1"].contains(&&*env::var("SSL").unwrap_or_default())
     }
+
+    /// Leaves the current task's Tokio coop budget exhausted, as on a busy task.
+    ///
+    /// Each poll of a Tokio channel spends one unit of the budget, and a channel that holds
+    /// a message only answers `Pending` once the budget is spent. Tokio does not expose the
+    /// budget's size, so this polls until that happens rather than assuming a count.
+    ///
+    /// # Panics
+    ///
+    /// If the budget is still left after `MAX_POLLS` polls, e.g. inside
+    /// `tokio::task::unconstrained`.
+    pub fn exhaust_coop_budget(cx: &mut std::task::Context<'_>) {
+        /// Bounds the loop only: far above Tokio's budget, which is 128 in Tokio 1.x.
+        const MAX_POLLS: usize = 10_000;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..MAX_POLLS {
+            tx.send(()).unwrap();
+            if rx.poll_recv(cx).is_pending() {
+                return;
+            }
+        }
+        panic!("the Tokio coop budget was not exhausted after {MAX_POLLS} polls");
+    }
 }
