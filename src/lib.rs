@@ -66,14 +66,25 @@
 //!     [dependencies]
 //!     mysql_async = { version = "*", default-features = false, features = ["minimal", "native-tls-tls"] }
 //!
-//! *   `rustls-tls` - enables rustls TLS backend with no provider. You should enable one
-//!     of existing providers using `aws-lc-rs` or `ring` features:
+//! *   `rustls-tls` - enables rustls TLS backend with no provider and bundled Mozilla root
+//!     certificates via `webpki-roots`. You should enable one of existing providers using
+//!     `aws-lc-rs` or `ring` features:
 //!
 //!     **Example:**
 //!
 //!     ```toml
 //!     [dependencies]
 //!     mysql_async = { version = "*", default-features = false, features = ["minimal-rust", "rustls-tls", "ring"] }
+//!     ```
+//!
+//! *   `rustls-tls-no-roots` - same as `rustls-tls`, without bundling `webpki-roots`. Supply root
+//!     certificates via [`SslOpts::with_root_certs`]:
+//!
+//!     **Example:**
+//!
+//!     ```toml
+//!     [dependencies]
+//!     mysql_async = { version = "*", default-features = false, features = ["minimal-rust", "rustls-tls-no-roots", "ring"] }
 //!
 //! *   `tracing` – enables instrumentation via `tracing` package.
 //!
@@ -525,7 +536,7 @@ pub use self::conn::Conn;
 #[doc(inline)]
 pub use self::conn::pool::Pool;
 
-#[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+#[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
 #[doc(inline)]
 pub use self::error::tls::TlsError;
 

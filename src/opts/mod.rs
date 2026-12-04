@@ -13,7 +13,7 @@ use mysql_common::constants::MariadbCapabilities;
 #[cfg(feature = "native-tls-tls")]
 pub use native_tls_opts::ClientIdentity;
 
-#[cfg(feature = "rustls-tls")]
+#[cfg(feature = "rustls-tls-no-roots")]
 pub use rustls_opts::ClientIdentity;
 
 use percent_encoding::percent_decode;
@@ -204,7 +204,7 @@ impl<'a> From<&'a [u8]> for PathOrBuf<'a> {
 /// ```
 /// # use mysql_async::SslOpts;
 /// # use std::path::Path;
-/// # #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+/// # #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
 /// # use mysql_async::ClientIdentity;
 /// // With native-tls
 /// # #[cfg(feature = "native-tls-tls")]
@@ -214,7 +214,7 @@ impl<'a> From<&'a [u8]> for PathOrBuf<'a> {
 ///     ));
 ///
 /// // With rustls
-/// # #[cfg(feature = "rustls-tls")]
+/// # #[cfg(feature = "rustls-tls-no-roots")]
 /// let ssl_opts = SslOpts::default()
 ///     .with_client_identity(Some(ClientIdentity::new(
 ///         Path::new("/path/to/chain").into(),
@@ -223,19 +223,19 @@ impl<'a> From<&'a [u8]> for PathOrBuf<'a> {
 /// ```
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Default)]
 pub struct SslOpts {
-    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
     client_identity: Option<ClientIdentity>,
     root_certs: Vec<PathOrBuf<'static>>,
     disable_built_in_roots: bool,
     skip_domain_validation: bool,
     accept_invalid_certs: bool,
     tls_hostname_override: Option<Cow<'static, str>>,
-    #[cfg(feature = "rustls-tls")]
+    #[cfg(feature = "rustls-tls-no-roots")]
     disable_tls_resumption: bool,
 }
 
 impl SslOpts {
-    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
     pub fn with_client_identity(mut self, identity: Option<ClientIdentity>) -> Self {
         self.client_identity = identity;
         self
@@ -337,13 +337,13 @@ impl SslOpts {
     /// assert_eq!(opts.ssl_opts().unwrap().disable_tls_resumption(), true);
     /// # Ok(()) }
     /// ```
-    #[cfg(feature = "rustls-tls")]
+    #[cfg(feature = "rustls-tls-no-roots")]
     pub fn with_disable_tls_resumption(mut self, disable_tls_resumption: bool) -> Self {
         self.disable_tls_resumption = disable_tls_resumption;
         self
     }
 
-    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
     pub fn client_identity(&self) -> Option<&ClientIdentity> {
         self.client_identity.as_ref()
     }
@@ -369,7 +369,7 @@ impl SslOpts {
     }
 
     /// Returns `true` if TLS session resumption is disabled.
-    #[cfg(feature = "rustls-tls")]
+    #[cfg(feature = "rustls-tls-no-roots")]
     pub fn disable_tls_resumption(&self) -> bool {
         self.disable_tls_resumption
     }
@@ -2033,7 +2033,7 @@ fn mysql_opts_from_url(url: &Url) -> std::result::Result<MysqlOpts, UrlError> {
     let mut skip_domain_validation = false;
     let mut accept_invalid_certs = false;
     let mut disable_built_in_roots = false;
-    #[cfg(feature = "rustls-tls")]
+    #[cfg(feature = "rustls-tls-no-roots")]
     let mut disable_tls_resumption = false;
 
     for (key, value) in query_pairs {
@@ -2338,7 +2338,7 @@ fn mysql_opts_from_url(url: &Url) -> std::result::Result<MysqlOpts, UrlError> {
                 }
             }
         } else if key == "disable_tls_resumption" {
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             {
                 match bool::from_str(&value) {
                     Ok(x) => {
@@ -2352,7 +2352,7 @@ fn mysql_opts_from_url(url: &Url) -> std::result::Result<MysqlOpts, UrlError> {
                     }
                 }
             }
-            #[cfg(not(feature = "rustls-tls"))]
+            #[cfg(not(feature = "rustls-tls-no-roots"))]
             {
                 return Err(UrlError::UnknownParameter { param: key });
             }
@@ -2374,7 +2374,7 @@ fn mysql_opts_from_url(url: &Url) -> std::result::Result<MysqlOpts, UrlError> {
         ssl_opts.accept_invalid_certs = accept_invalid_certs;
         ssl_opts.skip_domain_validation = skip_domain_validation;
         ssl_opts.disable_built_in_roots = disable_built_in_roots;
-        #[cfg(feature = "rustls-tls")]
+        #[cfg(feature = "rustls-tls-no-roots")]
         {
             ssl_opts.disable_tls_resumption = disable_tls_resumption;
         }
@@ -2563,7 +2563,7 @@ mod test {
         let opts = Opts::from_url(URL5).unwrap();
         assert_eq!(opts.ssl_opts(), None);
 
-        #[cfg(feature = "rustls-tls")]
+        #[cfg(feature = "rustls-tls-no-roots")]
         {
             const URL_RESUMPTION: &str =
                 "mysql://localhost/foo?require_ssl=true&disable_tls_resumption=true";

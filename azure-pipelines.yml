@@ -47,6 +47,7 @@ jobs:
 
           SSL=true COMPRESS=false cargo check --no-default-features --features default-rustls
           SSL=true COMPRESS=false cargo check --no-default-features --features default-rustls-ring
+          SSL=true COMPRESS=false cargo check --no-default-features --features minimal-rust,rustls-tls-no-roots,ring
           SSL=true COMPRESS=false cargo check --no-default-features --features minimal
           SSL=true COMPRESS=false cargo check --no-default-features --features minimal-rust
           SSL=true COMPRESS=false cargo check --no-default-features --features minimal,tracing

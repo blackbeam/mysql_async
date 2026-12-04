@@ -1,4 +1,4 @@
-#![cfg(feature = "rustls-tls")]
+#![cfg(feature = "rustls-tls-no-roots")]
 
 use rustls::pki_types::{pem, pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer};
 

@@ -168,7 +168,7 @@ pub(crate) enum Endpoint {
     Plain(Option<TcpStream>),
     #[cfg(feature = "native-tls-tls")]
     Secure(tokio_native_tls::TlsStream<TcpStream>),
-    #[cfg(feature = "rustls-tls")]
+    #[cfg(feature = "rustls-tls-no-roots")]
     Secure(tokio_rustls::client::TlsStream<tokio::net::TcpStream>),
     #[cfg(unix)]
     Socket(Socket),
@@ -219,7 +219,7 @@ impl Endpoint {
                 CheckTcpStream(tls_stream.get_mut().get_mut().get_mut()).await?;
                 Ok(())
             }
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             Endpoint::Secure(tls_stream) => {
                 let stream = tls_stream.get_mut().0;
                 CheckTcpStream(stream).await?;
@@ -234,7 +234,7 @@ impl Endpoint {
         }
     }
 
-    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
     pub fn is_secure(&self) -> bool {
         matches!(self, Endpoint::Secure(_))
     }
@@ -247,7 +247,7 @@ impl Endpoint {
             Endpoint::Secure(ref stream) => {
                 stream.get_ref().get_ref().get_ref().set_nodelay(val)?
             }
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             Endpoint::Secure(ref stream) => {
                 let stream = stream.get_ref().0;
                 stream.set_nodelay(val)?;
@@ -296,7 +296,7 @@ impl AsyncRead for Endpoint {
             }
             #[cfg(feature = "native-tls-tls")]
             Self::Secure(stream) => Pin::new(stream).poll_read(cx, buf),
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             Self::Secure(stream) => Pin::new(stream).poll_read(cx, buf),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_read(cx, buf),
@@ -317,7 +317,7 @@ impl AsyncWrite for Endpoint {
             }
             #[cfg(feature = "native-tls-tls")]
             Self::Secure(stream) => Pin::new(stream).poll_write(cx, buf),
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             Self::Secure(stream) => Pin::new(stream).poll_write(cx, buf),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_write(cx, buf),
@@ -335,7 +335,7 @@ impl AsyncWrite for Endpoint {
             }
             #[cfg(feature = "native-tls-tls")]
             Self::Secure(stream) => Pin::new(stream).poll_flush(cx),
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             Self::Secure(stream) => Pin::new(stream).poll_flush(cx),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_flush(cx),
@@ -353,7 +353,7 @@ impl AsyncWrite for Endpoint {
             }
             #[cfg(feature = "native-tls-tls")]
             Self::Secure(stream) => Pin::new(stream).poll_shutdown(cx),
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             Self::Secure(stream) => Pin::new(stream).poll_shutdown(cx),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_shutdown(cx),
@@ -447,7 +447,7 @@ impl Stream {
         Ok(())
     }
 
-    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+    #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
     pub(crate) fn is_secure(&self) -> bool {
         self.codec.as_ref().unwrap().get_ref().is_secure()
     }
@@ -582,7 +582,7 @@ mod test {
         let endpoint = stream.codec.as_mut().unwrap().get_ref();
         let stream = match endpoint {
             super::Endpoint::Plain(Some(stream)) => stream,
-            #[cfg(feature = "rustls-tls")]
+            #[cfg(feature = "rustls-tls-no-roots")]
             super::Endpoint::Secure(tls_stream) => tls_stream.get_ref().0,
             #[cfg(feature = "native-tls-tls")]
             super::Endpoint::Secure(tls_stream) => tls_stream.get_ref().get_ref().get_ref(),

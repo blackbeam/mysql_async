@@ -15,7 +15,7 @@ impl SslOpts {
     ) -> Result<TlsConnector> {
         panic!(
             "Client had asked for TLS connection but TLS support is disabled. \
-            Please enable one of the following features: [\"native-tls-tls\", \"rustls-tls\"]"
+            Please enable one of the following features: [\"native-tls-tls\", \"rustls-tls\", \"rustls-tls-no-roots\"]"
         )
     }
 }

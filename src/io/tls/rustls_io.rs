@@ -41,6 +41,7 @@ impl SslOpts {
         zero_config_check: Option<Arc<Mutex<Option<MariaDbZeroConfigCheck>>>>,
     ) -> Result<TlsConnector> {
         let mut root_store = RootCertStore::empty();
+        #[cfg(feature = "webpki-roots")]
         if !self.disable_built_in_roots() {
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|x| x.to_owned()));
         }
@@ -250,15 +251,45 @@ impl ServerCertVerifier for DangerousVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::{pki_types::ServerName, CertificateError, Error};
+    use rustls::{
+        pki_types::{pem::PemObject, ServerName},
+        CertificateError, Error,
+    };
+
+    const TEST_ROOT_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIBlDCCATmgAwIBAgIUYB9LFUfast9GdpYQRTH8LqWphD4wCgYIKoZIzj0EAwIw\n\
+HjEcMBoGA1UEAwwTbXlzcWxfYXN5bmMtdGVzdC1lYzAgFw0yNjA1MjMwNjQ5MzNa\n\
+GA8yMTI2MDQyOTA2NDkzM1owHjEcMBoGA1UEAwwTbXlzcWxfYXN5bmMtdGVzdC1l\n\
+YzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMoSiTtNPi80Sx+dJ65l/CgCSukb\n\
+aqrFp1vq3wrzgbOJ51Etcq7szOVgfVCtZlcbC1QD7TS119J9ELzQVOlJFu+jUzBR\n\
+MB0GA1UdDgQWBBSEYBKB4Y2cpNeLJCL4a444cXfQxzAfBgNVHSMEGDAWgBSEYBKB\n\
+4Y2cpNeLJCL4a444cXfQxzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kA\n\
+MEYCIQCEKz/dG8PRLqE5asy+Xcja5H8EOzOdQId9rl9+UmfD2wIhAMIwy9puBewL\n\
+0fndnN33G44NOnqH6QPMstJSEDX+XmyZ\n\
+-----END CERTIFICATE-----\n";
 
     fn verifier(accept_invalid_certs: bool) -> DangerousVerifier {
         let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots
+            .add(CertificateDer::from_pem_slice(TEST_ROOT_CERT).unwrap())
+            .unwrap();
         let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
             .build()
             .unwrap();
         DangerousVerifier::new(accept_invalid_certs, false, verifier, None)
+    }
+
+    #[tokio::test]
+    async fn build_tls_connector_with_custom_root_cert() {
+        let opts = SslOpts::default().with_root_certs(vec![TEST_ROOT_CERT.into()]);
+        assert!(opts.build_tls_connector(None).await.is_ok());
+    }
+
+    #[cfg(not(feature = "webpki-roots"))]
+    #[tokio::test]
+    async fn build_tls_connector_errors_without_roots_when_webpki_roots_disabled() {
+        let opts = SslOpts::default();
+        assert!(opts.build_tls_connector(None).await.is_err());
     }
 
     #[test]

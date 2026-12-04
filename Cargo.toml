@@ -106,8 +106,11 @@ minimal-rust = ["flate2/rust_backend"]
 # native-tls based TLS support
 native-tls-tls = ["native-tls", "tokio-native-tls", "pem"]
 
-# rustls based TLS support
-rustls-tls = ["rustls", "tokio-rustls", "webpki-roots", "dep:sha2", "dep:x509-parser"]
+# rustls based TLS support without bundled Mozilla root certificates
+rustls-tls-no-roots = ["rustls", "tokio-rustls", "dep:sha2", "dep:x509-parser"]
+
+# rustls based TLS support (includes bundled Mozilla root certificates via webpki-roots)
+rustls-tls = ["rustls-tls-no-roots", "webpki-roots"]
 
 aws-lc-rs = ["rustls/aws_lc_rs", "tokio-rustls/aws_lc_rs"]
 ring = ["rustls/ring", "tokio-rustls/ring"]
