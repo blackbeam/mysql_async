@@ -595,7 +595,7 @@ impl Conn {
 
     /// Returns true if io stream is encrypted.
     fn is_secure(&self) -> bool {
-        #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+        #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
         {
             self.inner
                 .stream
@@ -604,7 +604,7 @@ impl Conn {
                 .unwrap_or_default()
         }
 
-        #[cfg(not(any(feature = "native-tls-tls", feature = "rustls-tls")))]
+        #[cfg(not(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots")))]
         false
     }
 

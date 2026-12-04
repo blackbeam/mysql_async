@@ -713,7 +713,7 @@ async fn pre_authentication_packet_limit_applies() {
 /// Scenario: TLS is requested but loading a deliberately missing CA stops before provider setup.
 /// Guarantees: the actual SSL request advertises the installed packet cap without selecting crypto.
 #[tokio::test]
-#[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+#[cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
 async fn ssl_request_advertises_packet_limit() {
     let dir = tempfile::tempdir().unwrap();
     let ssl =

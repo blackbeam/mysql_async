@@ -67,14 +67,26 @@ By default there are only two features enabled:
     [dependencies]
     mysql_async = { version = "*", default-features = false, features = ["minimal", "native-tls-tls"] }
 
-*   `rustls-tls` - enables rustls TLS backend with no provider. You should enable one
-    of existing providers using `aws-lc-rs` or `ring` features:
+*   `rustls-tls` - enables rustls TLS backend with no provider and bundled Mozilla root
+    certificates via `webpki-roots`. You should enable one of existing providers using
+    `aws-lc-rs` or `ring` features:
 
     **Example:**
 
     ```toml
     [dependencies]
     mysql_async = { version = "*", default-features = false, features = ["minimal-rust", "rustls-tls", "ring"] }
+    ```
+
+*   `rustls-tls-no-roots` - same as `rustls-tls`, without bundling `webpki-roots`. Supply root
+    certificates via `SslOpts::with_root_certs`:
+
+    **Example:**
+
+    ```toml
+    [dependencies]
+    mysql_async = { version = "*", default-features = false, features = ["minimal-rust", "rustls-tls-no-roots", "ring"] }
+    ```
 
 *   `tracing` – enables instrumentation via `tracing` package.
 

@@ -1,4 +1,4 @@
-#![cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
+#![cfg(any(feature = "native-tls-tls", feature = "rustls-tls-no-roots"))]
 
 pub mod native_tls_error;
 pub mod rustls_error;
