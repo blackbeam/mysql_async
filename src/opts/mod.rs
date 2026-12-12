@@ -1339,7 +1339,8 @@ impl Opts {
             | CapabilityFlags::CLIENT_MULTI_STATEMENTS
             | CapabilityFlags::CLIENT_MULTI_RESULTS
             | CapabilityFlags::CLIENT_PS_MULTI_RESULTS
-            | CapabilityFlags::CLIENT_PLUGIN_AUTH;
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH
+            | CapabilityFlags::CLIENT_QUERY_ATTRIBUTES;
 
         if self.deprecate_eof() {
             out |= CapabilityFlags::CLIENT_DEPRECATE_EOF;

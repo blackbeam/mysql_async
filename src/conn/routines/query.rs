@@ -50,8 +50,18 @@ impl<L: TracingLevel> Routine<()> for QueryRoutine<'_, L> {
         }
 
         let fut = async move {
-            conn.write_command_data(Command::COM_QUERY, self.data)
-                .await?;
+            if conn.query_attributes_enabled() {
+                // With CLIENT_QUERY_ATTRIBUTES every COM_QUERY starts with the parameter
+                // count and the parameter-set count. This driver sends no text-protocol
+                // attributes, so both are 0 and 1 respectively.
+                let mut data = Vec::with_capacity(self.data.len() + 2);
+                data.extend_from_slice(&[0, 1]);
+                data.extend_from_slice(self.data);
+                conn.write_command_data(Command::COM_QUERY, &data).await?;
+            } else {
+                conn.write_command_data(Command::COM_QUERY, self.data)
+                    .await?;
+            }
             conn.read_result_set::<TextProtocol>(true, None).await?;
             Ok(())
         };

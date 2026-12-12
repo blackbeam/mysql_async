@@ -94,7 +94,10 @@ impl Recycler {
                 .discarded_unestablished_connection
                 .fetch_add(1, Ordering::Relaxed);
             self.discard.push(futures_util::future::ok(()).boxed());
-        } else if conn.inner.tx_status != TxStatus::None || conn.has_pending_result() {
+        } else if conn.inner.tx_status != TxStatus::None
+            || conn.has_pending_result()
+            || conn.has_pending_long_data()
+        {
             self.inner
                 .metrics
                 .dirty_connection_return

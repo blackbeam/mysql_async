@@ -6,20 +6,25 @@
 // option. All files in the project carrying such notice may not be copied,
 // modified, or distributed except according to those terms.
 
+use futures_core::{future::BoxFuture, Stream as FuturesStream};
 use futures_util::FutureExt;
 
 use mysql_common::{
     auth::{self, plugins::ChallengeResponsePlugin as _},
     constants::{
-        MariadbCapabilities, DEFAULT_MAX_ALLOWED_PACKET, UTF8MB4_GENERAL_CI, UTF8_GENERAL_CI,
+        CursorType, MariadbCapabilities, StmtBulkExecuteFlags, DEFAULT_MAX_ALLOWED_PACKET,
+        UTF8MB4_GENERAL_CI, UTF8_GENERAL_CI,
     },
     crypto::MariaDbZeroConfigCheck,
     io::ParseBuf,
     packets::{
-        AuthPlugin, AuthSwitchRequest, CommonOkPacket, ErrPacket, HandshakePacket,
-        HandshakeResponse, OkPacket, OkPacketDeserializer, OldAuthSwitchRequest, OldEofPacket,
-        ResultSetTerminator, SslRequest,
+        AuthPlugin, AuthSwitchRequest, BulkExecuteError, BulkExecuteRequest,
+        BulkExecuteRequestBuilder, BulkParam, ComStmtSendLongData, CommonOkPacket, ErrPacket,
+        HandshakePacket, HandshakeResponse, LongDataMode, OkPacket, OkPacketDeserializer,
+        OldAuthSwitchRequest, OldEofPacket, ResultSetTerminator, SslRequest, StmtExecuteError,
+        StmtExecuteRequest, StmtExecuteRequestBuilder, StmtParam,
     },
+    param::{ParamData, ServerFlavor},
     proto::MySerialize,
     row::Row,
 };
@@ -45,10 +50,15 @@ use crate::{
     conn::{pool::Pool, stmt_cache::StmtCache},
     consts::{CapabilityFlags, Command, StatusFlags},
     error::*,
+    from_row,
     io::Stream,
     opts::Opts,
     queryable::{
         query_result::{QueryResult, ResultSetMeta},
+        stmt::{
+            BulkResult, BulkResultStream, BulkStreamOptions, BulkSummary, ExecStreamOptions,
+            Statement, StmtParamEntry, StmtParams, StmtResultStream, UnitResult,
+        },
         transaction::TxStatus,
         BinaryProtocol, Queryable, TextProtocol,
     },
@@ -64,6 +74,9 @@ pub mod routines;
 pub mod stmt_cache;
 
 const DEFAULT_WAIT_TIMEOUT: usize = 28800;
+
+/// `ER_UNKNOWN_STMT_HANDLER`; `COM_STMT_RESET` reports it for a closed statement.
+const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
 
 type AuthState = (
     AuthContext,
@@ -135,6 +148,14 @@ pub(crate) enum PendingResult {
     Taken(Arc<ResultSetMeta>),
 }
 
+/// Long data that was sent but is not consumed by `COM_STMT_EXECUTE` yet.
+#[derive(Debug, Clone)]
+struct PendingLongData {
+    stmt_id: u32,
+    /// Parameter indices with long data sent, sorted and deduplicated.
+    params: Vec<u16>,
+}
+
 /// Mysql connection
 struct ConnInner {
     stream: Option<Stream>,
@@ -150,6 +171,8 @@ struct ConnInner {
     handshake_complete: bool,
     pool: Option<Pool>,
     pending_result: std::result::Result<Option<PendingResult>, ServerError>,
+    /// Long data that was sent but is not consumed by `COM_STMT_EXECUTE` yet.
+    pending_long_data: Option<PendingLongData>,
     tx_status: TxStatus,
     reset_upon_returning_to_a_pool: bool,
     opts: Opts,
@@ -208,6 +231,7 @@ impl ConnInner {
             version: (0, 0, 0),
             id: 0,
             pending_result: Ok(None),
+            pending_long_data: None,
             pool: None,
             tx_status: TxStatus::None,
             last_io: Instant::now(),
@@ -270,10 +294,820 @@ impl Drop for RoutineDropGuard {
     }
 }
 
+/// Executor for a prepared statement with long data support.
+///
+/// Holds `&mut Conn`, so other commands cannot interleave with long data streaming.
+/// Created by [`Conn::exec_prepared_with`]. Dropping it without executing leaves pending long
+/// data; the next command resets it.
+pub struct PreparedExecutor<'a> {
+    conn: &'a mut Conn,
+    stmt: &'a Statement,
+    builder: StmtExecuteRequestBuilder,
+    /// Parameter indices sent via `COM_STMT_SEND_LONG_DATA`.
+    long_data: Vec<u16>,
+}
+
+impl<'a> PreparedExecutor<'a> {
+    /// Low-level access to the request builder.
+    ///
+    /// Changing `server_flavor` or cursor flags here is the caller's responsibility.
+    pub fn builder_mut(&mut self) -> &mut StmtExecuteRequestBuilder {
+        &mut self.builder
+    }
+
+    /// Sends a chunk for `param`.
+    ///
+    /// Empty chunks are sent as-is. Chunks for different parameters may be interleaved.
+    pub async fn send(&mut self, param: u16, chunk: &[u8]) -> Result<()> {
+        if param >= self.stmt.num_params() {
+            return Err(DriverError::Stmt(StmtError::InvalidParamIndex {
+                index: param,
+                count: self.stmt.num_params(),
+            })
+            .into());
+        }
+
+        self.conn.send_long_data(self.stmt, param, chunk).await?;
+
+        if !self.long_data.contains(&param) {
+            self.long_data.push(param);
+        }
+
+        Ok(())
+    }
+
+    /// Builds and executes the request.
+    ///
+    /// Parameters sent via [`PreparedExecutor::send`] are replaced with
+    /// `StmtParam::external_long_data`, preserving their logical types; their inline values are
+    /// discarded. Passing a `NULL` or a raw parameter for such an index is an error.
+    ///
+    /// Pass [`StmtParams`] to attach named query attributes; they require a negotiated
+    /// `CLIENT_QUERY_ATTRIBUTES` capability and cannot use long data.
+    pub async fn execute<'p, P>(self, params: P) -> Result<QueryResult<'a, 'static, BinaryProtocol>>
+    where
+        P: Into<StmtParams<'p>>,
+    {
+        self.execute_impl(params.into()).await
+    }
+
+    async fn execute_impl<'p>(
+        self,
+        params: StmtParams<'p>,
+    ) -> Result<QueryResult<'a, 'static, BinaryProtocol>> {
+        let num_params = usize::from(self.stmt.num_params());
+        let mut entries = params.into_entries();
+
+        if entries.len() < num_params {
+            return Err(StmtExecuteError::ParamCountMismatch {
+                expected: num_params,
+                actual: entries.len(),
+            }
+            .into());
+        }
+
+        mark_long_data_entries(&mut entries[..num_params], &self.long_data)?;
+
+        let mut builder = self.builder;
+        let chunk_size = builder.chunk_size();
+
+        for (index, entry) in entries.into_iter().enumerate() {
+            let (name, param) = entry.into_parts();
+            let long = match name {
+                Some(name) => builder.add_named_param(name, param)?,
+                None => builder.add_param(param)?,
+            };
+
+            if let Some(long) = long {
+                if long.param().long_data_policy() == LongDataMode::External {
+                    continue;
+                }
+                if index >= num_params {
+                    return Err(StmtExecuteError::AttributeWithLongData {
+                        index: long.index() as usize,
+                    }
+                    .into());
+                }
+                let index = long.index();
+                for chunk in long.chunks(chunk_size) {
+                    self.conn.send_long_data(self.stmt, index, chunk).await?;
+                }
+            }
+        }
+
+        let request = builder.build(self.stmt.id())?;
+        self.conn.exec_prepared(self.stmt, request).await
+    }
+}
+
+/// Batching executor for `COM_STMT_BULK_EXECUTE` (MariaDB only).
+///
+/// Holds `&mut Conn`; rows are added without I/O and sent by [`BulkExecutor::flush`].
+#[derive(Debug)]
+pub struct BulkExecutor<'a> {
+    conn: &'a mut Conn,
+    stmt: &'a Statement,
+    builder: BulkExecuteRequestBuilder,
+    units: Vec<UnitResult>,
+    summary: BulkSummary,
+}
+
+impl<'a> BulkExecutor<'a> {
+    /// Low-level access to the bulk request builder.
+    pub fn builder_mut(&mut self) -> &mut BulkExecuteRequestBuilder {
+        &mut self.builder
+    }
+
+    /// Requests per-unit results (`SEND_UNIT_RESULTS`).
+    pub fn with_results(mut self) -> Self {
+        self.builder = self.builder.with_results();
+        self
+    }
+
+    /// Adds one row without sending it.
+    ///
+    /// Returns the row back if it does not fit into the current batch. In that case call
+    /// [`BulkExecutor::flush`] and pass the returned row again.
+    pub fn add_row(
+        &mut self,
+        row: impl IntoIterator<Item = BulkParam<'a>>,
+    ) -> Result<Option<Vec<BulkParam<'a>>>> {
+        self.builder.add_row(row).map_err(Into::into)
+    }
+
+    /// Sends the current batch.
+    pub async fn flush(&mut self) -> Result<BulkResult> {
+        if !self.builder.has_rows() {
+            return Ok(BulkResult {
+                units: Vec::new(),
+                summary: BulkSummary::default(),
+            });
+        }
+
+        let request = self.builder.build()?;
+        let rows = request.row_count() as u64;
+        let unit_results = request
+            .flags()
+            .contains(StmtBulkExecuteFlags::SEND_UNIT_RESULTS);
+        let result = self.conn.exec_bulk(self.stmt, request).await?;
+
+        let (units, affected_rows) = if unit_results {
+            let mut units = Vec::new();
+            let mut result = result;
+            while let Some(row) = result.next().await? {
+                let (id, affected_rows): (u64, u64) = from_row(row);
+                units.push(UnitResult::new(id, affected_rows));
+            }
+            let affected_rows = units.iter().map(|unit| unit.affected_rows()).sum();
+            (units, affected_rows)
+        } else {
+            result.drop_result().await?;
+            (Vec::new(), self.conn.affected_rows())
+        };
+
+        let last_insert_id = units
+            .iter()
+            .rev()
+            .find_map(|unit| (unit.id() != 0).then_some(unit.id()))
+            .or_else(|| self.conn.last_insert_id());
+
+        let batch_summary = BulkSummary {
+            rows,
+            batches: 1,
+            affected_rows,
+            last_insert_id,
+        };
+
+        self.summary.rows += rows;
+        self.summary.batches += 1;
+        self.summary.affected_rows += affected_rows;
+        if last_insert_id.is_some() {
+            self.summary.last_insert_id = last_insert_id;
+        }
+        self.units.extend(units.iter().copied());
+
+        Ok(BulkResult {
+            units,
+            summary: batch_summary,
+        })
+    }
+
+    /// Sends the remaining batch and returns all collected unit results.
+    pub async fn finish(mut self) -> Result<BulkResult> {
+        if self.builder.has_rows() {
+            self.flush().await?;
+        }
+
+        Ok(BulkResult {
+            units: self.units,
+            summary: self.summary,
+        })
+    }
+
+    /// Adds all rows and sends them in batches.
+    pub async fn execute<I, R>(mut self, rows: I) -> Result<BulkResult>
+    where
+        I: IntoIterator<Item = R>,
+        R: IntoIterator<Item = BulkParam<'a>>,
+    {
+        for row in rows {
+            let mut row = Some(row.into_iter().collect::<Vec<_>>());
+            while let Some(values) = row.take() {
+                row = match self.add_row(values)? {
+                    Some(values) => {
+                        self.flush().await?;
+                        Some(values)
+                    }
+                    None => None,
+                };
+            }
+        }
+
+        self.finish().await
+    }
+}
+
+fn mark_long_data_entries(entries: &mut [StmtParamEntry<'_>], long_data: &[u16]) -> Result<()> {
+    for &index in long_data {
+        let Some(entry) = entries.get_mut(index as usize) else {
+            return Err(DriverError::Stmt(StmtError::InvalidParamIndex {
+                index,
+                count: entries.len() as u16,
+            })
+            .into());
+        };
+        let param = entry.param_mut();
+
+        if matches!(param.as_ref().data(), ParamData::Null) {
+            return Err(StmtExecuteError::NullWithLongData {
+                index: index as usize,
+            }
+            .into());
+        }
+
+        let Some(ty) = param.as_ref().param_type() else {
+            return Err(StmtExecuteError::RawWithLongData {
+                index: index as usize,
+            }
+            .into());
+        };
+
+        *param = StmtParam::external_long_data(ty);
+    }
+
+    Ok(())
+}
+
+fn is_recoverable_prepared_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Server(_)
+            | Error::Driver(DriverError::Stmt(
+                StmtError::LongDataStateMismatch | StmtError::ExternalLongDataNotSent
+            ))
+    )
+}
+
 impl Conn {
     /// Returns connection identifier.
     pub fn id(&self) -> u32 {
         self.inner.id
+    }
+
+    /// Returns the client-side `max_allowed_packet` limit.
+    ///
+    /// This is the limit used for whole command packets, including the command byte.
+    pub fn max_allowed_packet(&self) -> usize {
+        self.inner
+            .stream
+            .as_ref()
+            .map(|stream| stream.get_max_allowed_packet())
+            .unwrap_or(DEFAULT_MAX_ALLOWED_PACKET)
+    }
+
+    /// Returns the server flavor used for parameter type mapping.
+    pub fn server_flavor(&self) -> ServerFlavor {
+        if self.inner.is_mariadb {
+            ServerFlavor::MariaDb
+        } else {
+            ServerFlavor::MySql
+        }
+    }
+
+    /// Returns a builder/executor for a prepared statement.
+    ///
+    /// Unlike [`Queryable::exec`], this gives you control on how statement parameters typed
+    /// and transferred to the server.
+    ///
+    /// This call performs `COM_STMT_RESET` on the given statement so that pending long data
+    /// cannot interfere with the builder.
+    pub async fn exec_prepared_with<'a>(
+        &'a mut self,
+        stmt: &'a Statement,
+    ) -> Result<PreparedExecutor<'a>> {
+        self.validate_statement(stmt)?;
+        // Keep this statement's pending long data for the unconditional reset below, but
+        // clean result sets, transactions and long data of other statements.
+        self.clean_dirty_except(Some(stmt.id())).await?;
+        self.routine(routines::ResetStatementRoutine { stmt_id: stmt.id() })
+            .await?;
+
+        if self
+            .inner
+            .pending_long_data
+            .as_ref()
+            .is_some_and(|pending| pending.stmt_id == stmt.id())
+        {
+            self.inner.pending_long_data = None;
+        }
+
+        let flavor = self.server_flavor();
+        let builder = self.stmt_execute_builder(stmt)?.server_flavor(flavor);
+        Ok(PreparedExecutor {
+            conn: self,
+            stmt,
+            builder,
+            long_data: Vec::new(),
+        })
+    }
+
+    /// Returns a batching executor for `COM_STMT_BULK_EXECUTE` (MariaDB only).
+    ///
+    /// This clears pending long data for all statements: bulk commands do not consume long
+    /// data, so keeping it across a bulk command is never correct.
+    pub async fn exec_bulk_with<'a>(&'a mut self, stmt: &'a Statement) -> Result<BulkExecutor<'a>> {
+        self.validate_statement(stmt)?;
+        self.ensure_bulk_supported()?;
+        if stmt.num_params() == 0 {
+            return Err(DriverError::Stmt(StmtError::BulkNoParams).into());
+        }
+
+        self.clean_dirty().await?;
+        let max_allowed_packet = self.max_allowed_packet();
+
+        Ok(BulkExecutor {
+            conn: self,
+            stmt,
+            builder: BulkExecuteRequestBuilder::new(max_allowed_packet, stmt.num_params()),
+            units: Vec::new(),
+            summary: BulkSummary::default(),
+        })
+    }
+
+    /// Executes one pre-built `COM_STMT_BULK_EXECUTE` batch.
+    ///
+    /// This is a low-level primitive; [`Conn::exec_bulk_with`] handles batching and unit
+    /// results.
+    pub async fn exec_bulk<'a>(
+        &'a mut self,
+        stmt: &'a Statement,
+        request: BulkExecuteRequest,
+    ) -> Result<QueryResult<'a, 'static, BinaryProtocol>> {
+        self.validate_statement(stmt)?;
+        self.ensure_bulk_supported()?;
+
+        if stmt.num_params() == 0 {
+            return Err(DriverError::Stmt(StmtError::BulkNoParams).into());
+        }
+        if request.row_count() == 0 {
+            return Err(StmtError::Bulk(BulkExecuteError::NoRows).into());
+        }
+        if request.arity() != usize::from(stmt.num_params()) {
+            return Err(StmtExecuteError::ParamCountMismatch {
+                expected: usize::from(stmt.num_params()),
+                actual: request.arity(),
+            }
+            .into());
+        }
+        if request
+            .flags()
+            .contains(StmtBulkExecuteFlags::SEND_UNIT_RESULTS)
+        {
+            self.ensure_bulk_unit_results_supported()?;
+        }
+
+        let body = request.into_body(stmt.id());
+        let needed = body.len();
+        let limit = self.max_allowed_packet();
+        if needed > limit {
+            return Err(
+                StmtError::Bulk(BulkExecuteError::PacketSizeTooSmall { needed, limit }).into(),
+            );
+        }
+
+        self.routine(routines::BulkCommandRoutine::new(
+            stmt,
+            crate::buffer_pool::PooledBuf::from_vec(body),
+        ))
+        .await?;
+        Ok(QueryResult::new(self))
+    }
+
+    pub(crate) fn exec_bulk_stream_impl<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: BulkStreamOptions,
+    ) -> BoxFuture<'a, Result<BulkResultStream<'a>>>
+    where
+        S: FuturesStream<Item = Result<Vec<BulkParam<'a>>>> + Send + 'a,
+    {
+        async move {
+            self.validate_statement(stmt)?;
+            self.ensure_bulk_supported()?;
+            if stmt.num_params() == 0 {
+                return Err(DriverError::Stmt(StmtError::BulkNoParams).into());
+            }
+            if options.unit_results {
+                self.ensure_bulk_unit_results_supported()?;
+            }
+
+            self.clean_dirty().await?;
+            Ok(BulkResultStream::new(self, stmt, stream, options))
+        }
+        .boxed()
+    }
+
+    fn ensure_bulk_supported(&self) -> Result<()> {
+        if self.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS) {
+            Ok(())
+        } else {
+            Err(DriverError::Stmt(StmtError::BulkNotSupported).into())
+        }
+    }
+
+    fn ensure_bulk_unit_results_supported(&self) -> Result<()> {
+        if self.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_BULK_UNIT_RESULTS) {
+            Ok(())
+        } else {
+            Err(DriverError::Stmt(StmtError::BulkUnitResultsNotSupported).into())
+        }
+    }
+
+    /// Sends a chunk of long data for the given parameter.
+    /// Chunks for different parameters may be interleaved.
+    ///
+    /// Used in conjunction with [`Conn::exec_prepared`].
+    ///
+    /// **This is a low-level primitive**: it leaves pending long data for the next execute or command
+    /// and does not track parameters for automatic `External` marking. Prefer
+    /// [`Conn::exec_prepared_with`] and [`PreparedExecutor::send`].
+    ///
+    /// `COM_STMT_SEND_LONG_DATA` has no response; errors are reported by the following execute.
+    /// Empty `data` is sent as one empty chunk so that the server enters the long-data state.
+    pub async fn send_long_data(
+        &mut self,
+        stmt: &Statement,
+        param: u16,
+        data: &[u8],
+    ) -> Result<()> {
+        if self.inner.routine_dropped.load(Ordering::Relaxed) {
+            return Err(DriverError::ConnectionClosed.into());
+        }
+
+        self.validate_statement(stmt)?;
+
+        if param >= stmt.num_params() {
+            return Err(DriverError::Stmt(StmtError::InvalidParamIndex {
+                index: param,
+                count: stmt.num_params(),
+            })
+            .into());
+        }
+
+        self.clean_dirty_except(Some(stmt.id())).await?;
+
+        let max_allowed_packet = self.max_allowed_packet();
+        let chunk_size = max_allowed_packet.saturating_sub(7);
+        if chunk_size == 0 {
+            return Err(StmtExecuteError::PacketSizeTooSmall {
+                value: max_allowed_packet,
+            }
+            .into());
+        }
+
+        {
+            let pending = self
+                .inner
+                .pending_long_data
+                .get_or_insert_with(|| PendingLongData {
+                    stmt_id: stmt.id(),
+                    params: Vec::new(),
+                });
+            if !pending.params.contains(&param) {
+                pending.params.push(param);
+                pending.params.sort_unstable();
+            }
+        }
+
+        let guard = RoutineDropGuard(Some(self.inner.routine_dropped.clone()));
+        self.inner.disconnected = true;
+        let result = self
+            .write_long_data(stmt.id(), param, data, chunk_size)
+            .await;
+        guard.defuse();
+
+        match result {
+            Ok(()) => {
+                self.inner.disconnected = false;
+                Ok(())
+            }
+            Err(err) => {
+                if self.inner.stream.is_some() {
+                    self.take_stream().close().await?;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn write_long_data(
+        &mut self,
+        stmt_id: u32,
+        param: u16,
+        data: &[u8],
+        chunk_size: usize,
+    ) -> Result<()> {
+        if data.is_empty() {
+            self.write_long_data_packet(stmt_id, param, &[]).await?;
+        } else {
+            for chunk in data.chunks(chunk_size) {
+                self.write_long_data_packet(stmt_id, param, chunk).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Executes the prepared request.
+    ///
+    /// This is a low-level primitive for requests built outside the driver. Prefer
+    /// [`Conn::exec_prepared_with`] for typed parameters and automatic long-data bookkeeping.
+    ///
+    /// The request body is sent as is. Every parameter listed in
+    /// [`StmtExecuteRequest::long_data_params`] must have its data sent beforehand via
+    /// [`Conn::send_long_data`]; this method does not send long-data chunks.
+    pub async fn exec_prepared<'a>(
+        &'a mut self,
+        stmt: &'a Statement,
+        request: StmtExecuteRequest,
+    ) -> Result<QueryResult<'a, 'static, BinaryProtocol>> {
+        self.validate_prepared(stmt, &request)?;
+        let long_data = request.long_data_params().to_vec();
+        let body = request.into_body();
+        self.exec_prepared_body(stmt, body, long_data, false).await
+    }
+
+    pub(crate) async fn exec_prepared_reset_stale<'a>(
+        &'a mut self,
+        stmt: &'a Statement,
+        request: StmtExecuteRequest,
+    ) -> Result<QueryResult<'a, 'static, BinaryProtocol>> {
+        self.validate_prepared(stmt, &request)?;
+        let long_data = request.long_data_params().to_vec();
+        let body = request.into_body();
+        self.exec_prepared_body(stmt, body, long_data, true).await
+    }
+
+    pub(crate) fn exec_prepared_stream_impl<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: ExecStreamOptions,
+    ) -> BoxFuture<'a, Result<StmtResultStream<'a>>>
+    where
+        S: FuturesStream<Item = Result<crate::queryable::stmt::StmtParams<'a>>> + Send + 'a,
+    {
+        async move {
+            if self.inner.routine_dropped.load(Ordering::Relaxed) {
+                return Err(DriverError::ConnectionClosed.into());
+            }
+
+            self.validate_statement(stmt)?;
+            self.clean_dirty().await?;
+
+            StmtResultStream::new(self, stmt, stream, options)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn validate_statement(&self, stmt: &Statement) -> Result<()> {
+        if stmt.connection_id() != self.id() {
+            return Err(DriverError::Stmt(StmtError::FromDifferentConnection {
+                statement_connection: stmt.connection_id(),
+                connection: self.id(),
+            })
+            .into());
+        }
+        Ok(())
+    }
+
+    fn validate_prepared(&self, stmt: &Statement, request: &StmtExecuteRequest) -> Result<()> {
+        self.validate_statement(stmt)?;
+
+        let actual_stmt_id = request
+            .body()
+            .get(1..5)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0);
+        if actual_stmt_id != stmt.id() {
+            return Err(StmtExecuteError::StatementMismatch {
+                expected: stmt.id(),
+                actual: actual_stmt_id,
+            }
+            .into());
+        }
+
+        let expected_params = usize::from(stmt.num_params());
+        let actual_params = request.metadata().len();
+        if actual_params < expected_params {
+            return Err(StmtExecuteError::ParamCountMismatch {
+                expected: expected_params,
+                actual: actual_params,
+            }
+            .into());
+        }
+        if actual_params > expected_params && !self.query_attributes_enabled() {
+            return Err(StmtExecuteError::QueryAttributesNotEnabled.into());
+        }
+
+        let flags = CursorType::from_bits_retain(request.body().get(5).copied().unwrap_or(0));
+        let has_parameter_count = flags.contains(CursorType::PARAMETER_COUNT_AVAILABLE);
+        if has_parameter_count && !self.query_attributes_enabled() {
+            return Err(StmtExecuteError::QueryAttributesNotEnabled.into());
+        }
+        if self.query_attributes_enabled() && !has_parameter_count && stmt.num_params() != 0 {
+            return Err(StmtError::InvalidQueryAttributesLayout.into());
+        }
+        let cursor_flags = CursorType::from_bits_retain(
+            flags.bits() & !CursorType::PARAMETER_COUNT_AVAILABLE.bits(),
+        );
+        if cursor_flags != CursorType::CURSOR_TYPE_NO_CURSOR {
+            return Err(DriverError::Stmt(StmtError::CursorNotSupported).into());
+        }
+
+        if let Some(&index) = request
+            .long_data_params()
+            .iter()
+            .find(|&&index| index >= stmt.num_params())
+        {
+            return Err(DriverError::Stmt(StmtError::InvalidParamIndex {
+                index,
+                count: stmt.num_params(),
+            })
+            .into());
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn exec_prepared_body<'a>(
+        &'a mut self,
+        stmt: &'a Statement,
+        body: Vec<u8>,
+        long_data: Vec<u16>,
+        reset_stale_long_data: bool,
+    ) -> Result<QueryResult<'a, 'static, BinaryProtocol>> {
+        if self.inner.routine_dropped.load(Ordering::Relaxed) {
+            return Err(DriverError::ConnectionClosed.into());
+        }
+
+        let guard = RoutineDropGuard(Some(self.inner.routine_dropped.clone()));
+        self.inner.disconnected = true;
+        let result = self
+            .execute_prepared(stmt, body, long_data, reset_stale_long_data)
+            .await;
+        guard.defuse();
+
+        match result {
+            Ok(()) => {
+                self.inner.disconnected = false;
+                Ok(QueryResult::new(self))
+            }
+            Err(err) if is_recoverable_prepared_error(&err) => {
+                self.inner.disconnected = false;
+                Err(err)
+            }
+            Err(err) => {
+                if self.inner.stream.is_some() {
+                    self.take_stream().close().await?;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_prepared(
+        &mut self,
+        stmt: &Statement,
+        body: Vec<u8>,
+        mut long_data: Vec<u16>,
+        reset_stale_long_data: bool,
+    ) -> Result<()> {
+        self.clean_dirty_except(Some(stmt.id())).await?;
+
+        long_data.sort_unstable();
+        long_data.dedup();
+
+        match self.inner.pending_long_data.as_ref() {
+            Some(pending) if pending.stmt_id == stmt.id() => {
+                if pending.params != long_data {
+                    self.clean_pending_long_data_except(None).await?;
+
+                    if !reset_stale_long_data {
+                        return Err(DriverError::Stmt(StmtError::LongDataStateMismatch).into());
+                    }
+
+                    // The high-level path never consumes manually sent long data.
+                    if !long_data.is_empty() {
+                        return Err(DriverError::Stmt(StmtError::ExternalLongDataNotSent).into());
+                    }
+                }
+            }
+            Some(_) => {
+                // Defensive: clean_dirty_except resets other statements.
+                self.clean_pending_long_data_except(None).await?;
+                if !long_data.is_empty() {
+                    return Err(DriverError::Stmt(StmtError::ExternalLongDataNotSent).into());
+                }
+            }
+            None if !long_data.is_empty() => {
+                return Err(DriverError::Stmt(StmtError::ExternalLongDataNotSent).into());
+            }
+            None => {}
+        }
+
+        self.write_command_body_unchecked(PooledBuf::from_vec(body))
+            .await?;
+        let result = self
+            .read_result_set::<BinaryProtocol>(true, Some(stmt))
+            .await;
+
+        match result {
+            Ok(()) => {
+                self.inner.pending_long_data = None;
+                Ok(())
+            }
+            // A server error does not always reset statement parameters (for example a
+            // `STMT_ERROR` caused by oversized long data), so reset explicitly. On a non-fatal
+            // reset failure keep pending data for the next command; a fatal reset error is
+            // returned instead.
+            Err(err @ Error::Server(_)) => match self.clean_pending_long_data_except(None).await {
+                Ok(()) => Err(err),
+                Err(reset_err) if reset_err.is_fatal() => Err(reset_err),
+                Err(_) => Err(err),
+            },
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_long_data_packet(
+        &mut self,
+        stmt_id: u32,
+        param: u16,
+        chunk: &[u8],
+    ) -> Result<()> {
+        let packet = ComStmtSendLongData::new(stmt_id, param, chunk);
+        self.write_command_unchecked(&packet).await
+    }
+
+    /// Writes a command without cleaning pending long data.
+    async fn write_command_unchecked<T: MySerialize>(&mut self, cmd: &T) -> Result<()> {
+        self.reset_seq_id();
+        self.write_struct(cmd).await
+    }
+
+    /// Writes an already-serialized command body without cleaning pending long data.
+    async fn write_command_body_unchecked(&mut self, body: PooledBuf) -> Result<()> {
+        self.reset_seq_id();
+        self.write_packet(body).await
+    }
+
+    pub(crate) async fn clean_pending_long_data_except(&mut self, keep: Option<u32>) -> Result<()> {
+        let Some(pending) = self.inner.pending_long_data.take() else {
+            return Ok(());
+        };
+
+        if Some(pending.stmt_id) == keep {
+            self.inner.pending_long_data = Some(pending);
+            return Ok(());
+        }
+
+        let result = self
+            .routine(routines::ResetStatementRoutine {
+                stmt_id: pending.stmt_id,
+            })
+            .await;
+
+        match result {
+            Ok(()) => Ok(()),
+            Err(Error::Server(err)) if err.code == ER_UNKNOWN_STMT_HANDLER => Ok(()),
+            Err(err) => {
+                self.inner.pending_long_data = Some(pending);
+                Err(err)
+            }
+        }
     }
 
     /// Returns the disconnected state of the connection.
@@ -395,6 +1229,24 @@ impl Conn {
         self.inner.mariadb_capabilities.contains(c)
     }
 
+    /// Whether `CLIENT_QUERY_ATTRIBUTES` was negotiated with the server.
+    pub fn query_attributes_enabled(&self) -> bool {
+        self.has_capabilities(CapabilityFlags::CLIENT_QUERY_ATTRIBUTES)
+    }
+
+    /// Creates a statement execute builder matching the negotiated protocol layout.
+    pub(crate) fn stmt_execute_builder(
+        &self,
+        stmt: &Statement,
+    ) -> Result<StmtExecuteRequestBuilder> {
+        StmtExecuteRequestBuilder::new(
+            self.max_allowed_packet(),
+            stmt.num_params(),
+            self.query_attributes_enabled(),
+        )
+        .map_err(Into::into)
+    }
+
     /// Connection attributes to send, if the server advertises the capability.
     fn connect_attributes_to_send(&self) -> Option<&HashMap<String, String>> {
         self.inner
@@ -475,6 +1327,10 @@ impl Conn {
 
     pub(crate) fn has_pending_result(&self) -> bool {
         self.inner.pending_result.is_err() || matches!(self.inner.pending_result, Ok(Some(_)))
+    }
+
+    pub(crate) fn has_pending_long_data(&self) -> bool {
+        self.inner.pending_long_data.is_some()
     }
 
     /// Sets the given pending result metadata for this connection. Returns the previous value.
@@ -664,12 +1520,19 @@ impl Conn {
             nonce
         };
 
-        self.inner.capabilities = handshake.capabilities() & self.inner.opts.get_capabilities();
         self.inner.version = handshake
             .maria_db_server_version_parsed()
             .inspect(|_| self.inner.is_mariadb = true)
             .or_else(|| handshake.server_version_parsed())
             .unwrap_or((0, 0, 0));
+        self.inner.capabilities = handshake.capabilities() & self.inner.opts.get_capabilities();
+        // CLIENT_QUERY_ATTRIBUTES is supported by MySQL 8.0.26+; earlier 8.0 releases mishandle
+        // the flags byte, and MariaDB does not support the MySQL query-attributes layout.
+        if self.inner.is_mariadb || self.inner.version < (8, 0, 26) {
+            self.inner
+                .capabilities
+                .remove(CapabilityFlags::CLIENT_QUERY_ATTRIBUTES);
+        }
         self.inner.id = handshake.connection_id();
         self.inner.status = handshake.status_flags();
 
@@ -1344,6 +2207,7 @@ impl Conn {
 
         if supports_com_reset_connection {
             self.routine(routines::ResetRoutine).await?;
+            self.inner.pending_long_data = None;
             self.inner.stmt_cache.clear();
             self.inner.infile_handler = None;
             self.run_setup_commands().await?;
@@ -1386,6 +2250,7 @@ impl Conn {
         let conn_opts = &mut self.inner.opts;
         opts.update_opts(conn_opts);
         self.routine(routines::ChangeUser).await?;
+        self.inner.pending_long_data = None;
         self.inner.stmt_cache.clear();
         self.inner.infile_handler = None;
         self.run_setup_commands().await?;
@@ -1480,6 +2345,7 @@ impl Conn {
                 break;
             }
         }
+        self.clean_pending_long_data_except(None).await?;
         Ok(self)
     }
 }
@@ -1491,8 +2357,13 @@ mod test {
         stream::{self, StreamExt},
         FutureExt,
     };
-    use mysql_common::constants::{
-        CapabilityFlags, MariadbCapabilities, StatusFlags, MAX_PAYLOAD_LEN,
+    use mysql_common::{
+        constants::{CapabilityFlags, MariadbCapabilities, StatusFlags, MAX_PAYLOAD_LEN},
+        packets::{
+            BulkExecuteRequestBuilder, BulkParam, StmtExecuteError, StmtExecuteRequest,
+            StmtExecuteRequestBuilder, StmtParam,
+        },
+        param::{Param, ParamType, ServerFlavor},
     };
     use rand::RngExt as _;
     use tokio::{
@@ -1501,9 +2372,37 @@ mod test {
     };
 
     use crate::{
-        from_row, params, prelude::*, test_misc::get_opts, ChangeUserOpts, Conn, DriverError,
-        Error, OptsBuilder, Pool, ServerError, Value, WhiteListFsHandler,
+        from_row, params, prelude::*, test_misc::get_opts, BulkStreamOptions, ChangeUserOpts, Conn,
+        DriverError, Error, ExecStreamOptions, LongDataMode, OptsBuilder, Pool, PoolConstraints,
+        PoolOpts, ServerError, StmtError, StmtParams, StmtResultStream, TypeReuse, Value,
+        WhiteListFsHandler,
     };
+
+    async fn drain_stmt_stream(mut stream: StmtResultStream<'_>) -> super::Result<u64> {
+        let mut count = 0;
+        while let Some(item) = stream.next().await {
+            item?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn stmt_request<'a>(
+        stmt_id: u32,
+        budget: usize,
+        flavor: ServerFlavor,
+        query_attributes: bool,
+        params: impl IntoIterator<Item = StmtParam<'a>>,
+    ) -> super::Result<StmtExecuteRequest> {
+        let params = params.into_iter().collect::<Vec<_>>();
+        let mut builder =
+            StmtExecuteRequestBuilder::new(budget, params.len() as u16, query_attributes)?
+                .server_flavor(flavor);
+        for param in params {
+            builder.add_param(param)?;
+        }
+        Ok(builder.build(stmt_id)?)
+    }
 
     fn random_pass() -> String {
         let mut rng = rand::rng();
@@ -2491,15 +3390,27 @@ mod test {
         assert_eq!(inserted_rows[1], (7, row_data_2));
         assert_eq!(inserted_rows[2], (22, row_data_3));
 
-        // Some corner cases: single row exceeding max_allowed_packet and
-        // empty batch
+        // Some corner cases: a single row exceeding max_allowed_packet.
+        // On MySQL, a non-bulk batch sends oversized values via long data, so this now
+        // succeeds. MariaDB bulk execute has no long data path and still has to fail.
         row_data_1 = "x".repeat(CLIENT_MAX_PACKET_SIZE);
         let params: Vec<(u64, &str)> = vec![(33, &row_data_1[..])];
         let result = conn.exec_batch(query, params).await;
-        assert!(
-            result.is_err(),
-            "Batch execution should fail due to packet size exceeding max_allowed_packet"
-        );
+
+        if conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS) {
+            assert!(
+                result.is_err(),
+                "Bulk execution should fail due to packet size exceeding max_allowed_packet"
+            );
+        } else {
+            result.expect("A large single row should be sent via long data");
+            // Select only the length: the value itself is larger than max_allowed_packet.
+            let inserted: Option<u64> = conn
+                .query_first("SELECT LENGTH(val) FROM t_large_batch WHERE id = 33")
+                .await
+                .unwrap();
+            assert_eq!(inserted, Some(row_data_1.len() as u64));
+        }
     }
 
     #[tokio::test]
@@ -3313,6 +4224,907 @@ mod test {
         assert_eq!(fetched_rows[0], 12);
         assert_eq!(fetched_rows2[0], 42);
         assert_eq!(fetched_rows3[0], "foo".to_owned());
+    }
+
+    #[tokio::test]
+    async fn should_recover_after_oversized_long_data() -> super::Result<()> {
+        let opts = get_opts().max_allowed_packet(Some(512 * 1024));
+        let mut conn = Conn::new(opts).await?;
+        conn.query_drop("CREATE TEMPORARY TABLE t_oversized_long_data (val LONGBLOB)")
+            .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_oversized_long_data (val) VALUES (?)")
+            .await?;
+
+        let server_max: u64 = conn
+            .query_first("SELECT @@max_allowed_packet")
+            .await?
+            .unwrap();
+        let data = vec![b'x'; server_max as usize + 1024 * 1024];
+        conn.send_long_data(&stmt, 0, &data).await?;
+        drop(data);
+
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [StmtParam::external_long_data(ParamType::Blob)],
+        )?;
+        let err = conn.exec_prepared(&stmt, request).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Server(_)),
+            "expected a server error, got {err:?}"
+        );
+
+        // The server keeps the failed LONG_DATA_VALUE, so recovery requires COM_STMT_RESET.
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [Param::blob(b"ok".as_slice()).into()],
+        )?;
+        let result = conn.exec_prepared(&stmt, request).await?;
+        drop(result);
+
+        let value: Vec<u8> = conn
+            .query_first("SELECT val FROM t_oversized_long_data")
+            .await?
+            .unwrap();
+        assert_eq!(value, b"ok");
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reject_statement_id_mismatch_in_exec_prepared() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt_a = conn.prep("SELECT ?").await?;
+        let stmt_b = conn.prep("SELECT ? AS b").await?;
+
+        let request = stmt_request(
+            stmt_a.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [Param::int(1).into()],
+        )?;
+        let err = conn.exec_prepared(&stmt_b, request).await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Driver(DriverError::Stmt(StmtError::Execute(
+                StmtExecuteError::StatementMismatch { expected, actual }
+            ))) if expected == stmt_b.id() && actual == stmt_a.id()
+        ));
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reject_foreign_statement_in_prepared_stream() -> super::Result<()> {
+        let mut conn_a = Conn::new(get_opts()).await?;
+        let mut conn_b = Conn::new(get_opts()).await?;
+        let stmt_a = conn_a.prep("SELECT ?").await?;
+        let _stmt_b = conn_b.prep("SELECT ?").await?;
+
+        let params = stream::iter([Ok(vec![StmtParam::from(Param::int(1))].into())]);
+        let result = conn_b
+            .exec_prepared_stream(&stmt_a, params, ExecStreamOptions::default())
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Driver(DriverError::Stmt(
+                StmtError::FromDifferentConnection { .. }
+            )))
+        ));
+        drop(result);
+
+        conn_a.disconnect().await?;
+        conn_b.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reject_foreign_statement_in_exec_iter() -> super::Result<()> {
+        let mut conn_a = Conn::new(get_opts()).await?;
+        let mut conn_b = Conn::new(get_opts()).await?;
+        let stmt_a = conn_a.prep("SELECT 'a'").await?;
+        let _stmt_b = conn_b.prep("SELECT 'b'").await?;
+
+        let result = conn_b.exec_iter(&stmt_a, ()).await;
+        assert!(matches!(
+            result,
+            Err(Error::Driver(DriverError::Stmt(
+                StmtError::FromDifferentConnection { .. }
+            )))
+        ));
+
+        conn_a.disconnect().await?;
+        conn_b.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reject_foreign_statement_in_exec_batch() -> super::Result<()> {
+        let mut conn_a = Conn::new(get_opts()).await?;
+        let mut conn_b = Conn::new(get_opts()).await?;
+        conn_a
+            .query_drop("CREATE TEMPORARY TABLE t_foreign_batch (id INT)")
+            .await?;
+        conn_b
+            .query_drop("CREATE TEMPORARY TABLE t_foreign_batch (id INT)")
+            .await?;
+        let stmt_a = conn_a
+            .prep("INSERT INTO t_foreign_batch (id) VALUES (?)")
+            .await?;
+        let _stmt_b = conn_b
+            .prep("INSERT INTO t_foreign_batch (id) VALUES (?)")
+            .await?;
+
+        let result = conn_b.exec_batch(&stmt_a, [(1,)]).await;
+        assert!(matches!(
+            result,
+            Err(Error::Driver(DriverError::Stmt(
+                StmtError::FromDifferentConnection { .. }
+            )))
+        ));
+
+        let count: u64 = conn_b
+            .query_first("SELECT COUNT(*) FROM t_foreign_batch")
+            .await?
+            .unwrap();
+        assert_eq!(count, 0);
+
+        conn_a.disconnect().await?;
+        conn_b.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_clean_pending_long_data_when_returning_to_pool() -> super::Result<()> {
+        let opts = OptsBuilder::from_opts(get_opts()).pool_opts(
+            PoolOpts::default()
+                .with_constraints(PoolConstraints::new(1, 1).unwrap())
+                .with_reset_connection(false),
+        );
+        let pool = Pool::new(opts);
+        let mut conn = pool.get_conn().await?;
+        let stmt = conn.prep("SELECT ?").await?;
+        conn.send_long_data(&stmt, 0, b"stale").await?;
+        drop(conn);
+
+        let mut conn = pool.get_conn().await?;
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [Param::int(42).into()],
+        )?;
+        let mut result = conn.exec_prepared(&stmt, request).await?;
+        let value: i64 = from_row(result.next().await?.unwrap());
+        assert_eq!(value, 42);
+        drop(result);
+
+        drop(conn);
+        pool.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_bulk_with_rows() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        if !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS)
+        {
+            return Ok(());
+        }
+
+        conn.query_drop(
+            "CREATE TEMPORARY TABLE t_bulk_executor (id INT AUTO_INCREMENT PRIMARY KEY, val VARCHAR(32))",
+        )
+        .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_bulk_executor (val) VALUES (?)")
+            .await?;
+
+        let bulk = conn.exec_bulk_with(&stmt).await?;
+        let result = bulk
+            .execute([
+                [BulkParam::from(Param::bytes(b"a".as_slice()))],
+                [BulkParam::from(Param::bytes(b"b".as_slice()))],
+            ])
+            .await?;
+        assert_eq!(result.summary.rows, 2);
+        assert_eq!(result.summary.affected_rows, 2);
+        let count: u64 = conn
+            .query_first("SELECT COUNT(*) FROM t_bulk_executor")
+            .await?
+            .unwrap();
+        assert_eq!(count, 2);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_bulk_stream_without_unit_results() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        if !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS)
+        {
+            return Ok(());
+        }
+
+        conn.query_drop(
+            "CREATE TEMPORARY TABLE t_bulk_stream_plain (id INT AUTO_INCREMENT PRIMARY KEY, val VARCHAR(32))",
+        )
+        .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_bulk_stream_plain (val) VALUES (?)")
+            .await?;
+
+        let rows = stream::iter([
+            Ok(vec![BulkParam::from(Param::bytes(b"a".as_slice()))]),
+            Ok(vec![BulkParam::from(Param::bytes(b"b".as_slice()))]),
+        ]);
+        let results = conn
+            .exec_bulk_stream(&stmt, rows, BulkStreamOptions::new())
+            .await?;
+        let summary = results.finish().await?;
+        assert_eq!(summary.rows, 2);
+        assert_eq!(summary.affected_rows, 2);
+
+        let count: u64 = conn
+            .query_first("SELECT COUNT(*) FROM t_bulk_stream_plain")
+            .await?
+            .unwrap();
+        assert_eq!(count, 2);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_bulk_stream_with_borrowed_rows() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        if !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS)
+        {
+            return Ok(());
+        }
+
+        conn.query_drop(
+            "CREATE TEMPORARY TABLE t_bulk_borrowed (id INT AUTO_INCREMENT PRIMARY KEY, val VARCHAR(32))",
+        )
+        .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_bulk_borrowed (val) VALUES (?)")
+            .await?;
+
+        let values = [Value::from("a"), Value::from("b")];
+        let rows = stream::iter(values.iter().map(|value| Ok(vec![BulkParam::from(value)])));
+        let results = conn
+            .exec_bulk_stream(&stmt, rows, BulkStreamOptions::new())
+            .await?;
+        let summary = results.finish().await?;
+        assert_eq!(summary.rows, 2);
+        assert_eq!(summary.affected_rows, 2);
+        drop(values);
+
+        let count: u64 = conn
+            .query_first("SELECT COUNT(*) FROM t_bulk_borrowed")
+            .await?
+            .unwrap();
+        assert_eq!(count, 2);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_bulk_with_unit_results() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        if !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS)
+            || !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_BULK_UNIT_RESULTS)
+        {
+            return Ok(());
+        }
+
+        conn.query_drop(
+            "CREATE TEMPORARY TABLE t_bulk_units (id INT AUTO_INCREMENT PRIMARY KEY, val VARCHAR(32))",
+        )
+        .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_bulk_units (val) VALUES (?)")
+            .await?;
+
+        let mut bulk = conn.exec_bulk_with(&stmt).await?.with_results();
+        bulk.add_row([BulkParam::from(Param::bytes(b"a".as_slice()))])?;
+        bulk.add_row([BulkParam::from(Param::bytes(b"b".as_slice()))])?;
+        let batch = bulk.flush().await?;
+
+        assert_eq!(batch.units.len(), 2);
+        assert!(batch.units.iter().all(|unit| unit.id() != 0));
+        assert_eq!(
+            batch
+                .units
+                .iter()
+                .map(|unit| unit.affected_rows())
+                .sum::<u64>(),
+            2
+        );
+
+        let result = bulk.finish().await?;
+        assert_eq!(result.units.len(), 2);
+        assert_eq!(result.summary.rows, 2);
+        assert_eq!(result.summary.affected_rows, 2);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_bulk_stream_with_unit_results() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        if !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS)
+            || !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_BULK_UNIT_RESULTS)
+        {
+            return Ok(());
+        }
+
+        conn.query_drop(
+            "CREATE TEMPORARY TABLE t_bulk_stream (id INT AUTO_INCREMENT PRIMARY KEY, val VARCHAR(32))",
+        )
+        .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_bulk_stream (val) VALUES (?)")
+            .await?;
+
+        let rows = stream::iter([
+            Ok(vec![BulkParam::from(Param::bytes(b"a".as_slice()))]),
+            Ok(vec![BulkParam::from(Param::bytes(b"b".as_slice()))]),
+        ]);
+        let mut results = conn
+            .exec_bulk_stream(&stmt, rows, BulkStreamOptions::new().unit_results(true))
+            .await?;
+
+        let mut units = Vec::new();
+        while let Some(unit) = results.next().await {
+            units.push(unit?);
+        }
+        assert_eq!(units.len(), 2);
+        assert_eq!(
+            units.iter().map(|unit| unit.affected_rows()).sum::<u64>(),
+            2
+        );
+        assert_eq!(results.summary().rows, 2);
+        drop(results);
+
+        let count: u64 = conn
+            .query_first("SELECT COUNT(*) FROM t_bulk_stream")
+            .await?
+            .unwrap();
+        assert_eq!(count, 2);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reject_bulk_on_mysql() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        if conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS) {
+            return Ok(());
+        }
+
+        let stmt = conn.prep("SELECT ?").await?;
+        let err = conn.exec_bulk_with(&stmt).await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Driver(DriverError::Stmt(StmtError::BulkNotSupported))
+        ));
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_bulk_raw() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        if !conn.has_mariadb_capabilities(MariadbCapabilities::MARIADB_CLIENT_STMT_BULK_OPERATIONS)
+        {
+            return Ok(());
+        }
+
+        conn.query_drop(
+            "CREATE TEMPORARY TABLE t_bulk_raw (id INT AUTO_INCREMENT PRIMARY KEY, val VARCHAR(32))",
+        )
+        .await?;
+        let stmt = conn.prep("INSERT INTO t_bulk_raw (val) VALUES (?)").await?;
+
+        let mut builder =
+            BulkExecuteRequestBuilder::new(conn.max_allowed_packet(), stmt.num_params());
+        assert_eq!(
+            builder.add_row([BulkParam::from(Param::bytes(b"a".as_slice()))])?,
+            None
+        );
+        let request = builder.build()?;
+        let result = conn.exec_bulk(&stmt, request).await?;
+        result.drop_result().await?;
+
+        let count: u64 = conn
+            .query_first("SELECT COUNT(*) FROM t_bulk_raw")
+            .await?
+            .unwrap();
+        assert_eq!(count, 1);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_prepared_with_explicit_types() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?, ?, ?").await?;
+
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [
+                Param::blob(&b"\x00\xff"[..]).into(),
+                Param::date(2024, 1, 2).as_type(ParamType::Date)?.into(),
+                Param::null().into(),
+            ],
+        )?;
+
+        let mut result = conn.exec_prepared(&stmt, request).await?;
+        let row = result.next().await?.unwrap();
+        let (blob, date, null): (Vec<u8>, Value, Value) = from_row(row);
+        assert_eq!(blob, b"\x00\xff");
+        assert_eq!(date, Value::Date(2024, 1, 2, 0, 0, 0, 0));
+        assert_eq!(null, Value::NULL);
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_prepared_with_query_attribute() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+
+        if !conn.query_attributes_enabled() {
+            conn.disconnect().await?;
+            return Ok(());
+        }
+
+        let stmt = conn.prep("SELECT ?").await?;
+        let params = StmtParams::default()
+            .named("p", StmtParam::from(Param::int(1)))
+            .named("a", StmtParam::from(Param::int(2)));
+        let mut result = conn
+            .exec_prepared_with(&stmt)
+            .await?
+            .execute(params)
+            .await?;
+        let row = result.next().await?.unwrap();
+        let (value,): (i64,) = from_row(row);
+        assert_eq!(value, 1);
+        assert!(result.next().await?.is_none());
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_with_query_attribute() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+
+        if !conn.query_attributes_enabled() {
+            conn.disconnect().await?;
+            return Ok(());
+        }
+
+        let stmt = conn.prep("SELECT ?").await?;
+        let params = stream::iter([Ok(StmtParams::default()
+            .named("p", StmtParam::from(Param::int(1)))
+            .named("a", StmtParam::from(Param::int(2))))]);
+        let results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+        assert_eq!(drain_stmt_stream(results).await?, 1);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_prepared_with_always_long_data() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+
+        let mut builder = StmtExecuteRequestBuilder::new(
+            conn.max_allowed_packet(),
+            stmt.num_params(),
+            conn.query_attributes_enabled(),
+        )?
+        .server_flavor(conn.server_flavor());
+        let long = builder
+            .add_param(
+                StmtParam::from(Param::blob(b"hello".as_slice())).long_data(LongDataMode::Always),
+            )?
+            .expect("long data parameter");
+        let chunk_size = builder.chunk_size();
+        for chunk in long.chunks(chunk_size) {
+            conn.send_long_data(&stmt, long.index(), chunk).await?;
+        }
+        let request = builder.build(stmt.id())?;
+
+        let mut result = conn.exec_prepared(&stmt, request).await?;
+        let value: Vec<u8> = from_row(result.next().await?.unwrap());
+        assert_eq!(value, b"hello");
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_prepared_with_external_long_data() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+
+        conn.send_long_data(&stmt, 0, b"hello").await?;
+        conn.send_long_data(&stmt, 0, b" world").await?;
+
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [StmtParam::external_long_data(ParamType::Blob)],
+        )?;
+
+        let mut result = conn.exec_prepared(&stmt, request).await?;
+        let value: Vec<u8> = from_row(result.next().await?.unwrap());
+        assert_eq!(value, b"hello world");
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_prepared_with_multiple_long_data_params() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?, ?").await?;
+
+        let mut exec = conn.exec_prepared_with(&stmt).await?;
+        exec.send(0, b"hello").await?;
+        exec.send(0, b" ").await?;
+        exec.send(1, b"world").await?;
+
+        // Values are ignored for parameters sent via `send`; the executor marks them as External.
+        let mut result = exec
+            .execute([
+                Param::blob(b"ignored").into(),
+                Param::blob(b"ignored").into(),
+            ])
+            .await?;
+        let (first, second): (Vec<u8>, Vec<u8>) = from_row(result.next().await?.unwrap());
+        assert_eq!(first, b"hello ");
+        assert_eq!(second, b"world");
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reset_stale_long_data_in_exec_prepared_with() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+
+        conn.send_long_data(&stmt, 0, b"stale").await?;
+
+        // `exec_prepared_with` resets statement long data unconditionally.
+        let mut exec = conn.exec_prepared_with(&stmt).await?;
+        exec.send(0, b"fresh").await?;
+
+        let mut result = exec.execute([Param::blob(b"ignored").into()]).await?;
+        let value: Vec<u8> = from_row(result.next().await?.unwrap());
+        assert_eq!(value, b"fresh");
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reset_stale_long_data_before_next_command() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+
+        conn.send_long_data(&stmt, 0, b"stale").await?;
+        conn.query_drop("SELECT 1").await?;
+
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [Param::int(42).into()],
+        )?;
+
+        let mut result = conn.exec_prepared(&stmt, request).await?;
+        let value: i64 = from_row(result.next().await?.unwrap());
+        assert_eq!(value, 42);
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reject_mismatched_external_long_data() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+
+        conn.send_long_data(&stmt, 0, b"stale").await?;
+
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [Param::int(42).into()],
+        )?;
+
+        let result = conn.exec_prepared(&stmt, request).await;
+        assert!(matches!(
+            result,
+            Err(Error::Driver(DriverError::Stmt(
+                StmtError::LongDataStateMismatch
+            )))
+        ));
+
+        // The failed execute must have reset the stale long data.
+        conn.query_drop("SELECT 1").await?;
+        let request = stmt_request(
+            stmt.id(),
+            conn.max_allowed_packet(),
+            conn.server_flavor(),
+            conn.query_attributes_enabled(),
+            [Param::int(42).into()],
+        )?;
+        let mut result = conn.exec_prepared(&stmt, request).await?;
+        let value: i64 = from_row(result.next().await?.unwrap());
+        assert_eq!(value, 42);
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_requests_with_type_reuse() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+        let params =
+            stream::iter(1..=4).map(|value| Ok(vec![StmtParam::from(Param::int(value))].into()));
+
+        let results = conn
+            .exec_prepared_stream(
+                &stmt,
+                params,
+                ExecStreamOptions::new().type_reuse(TypeReuse::IfSame),
+            )
+            .await?;
+        assert_eq!(drain_stmt_stream(results).await?, 4);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_requests_with_default_type_reuse() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+        let params =
+            stream::iter(1..=4).map(|value| Ok(vec![StmtParam::from(Param::int(value))].into()));
+
+        let results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+        assert_eq!(drain_stmt_stream(results).await?, 4);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_requests_with_different_types() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+        let params = stream::iter([
+            Ok(vec![StmtParam::from(Param::int(1))].into()),
+            Ok(vec![StmtParam::from(Param::blob(b"blob".as_slice()))].into()),
+            Ok(vec![StmtParam::from(Param::int(3))].into()),
+        ]);
+
+        let results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+        assert_eq!(drain_stmt_stream(results).await?, 3);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_reject_external_long_data_in_prepared_stream() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+
+        let params = stream::iter([Ok(
+            vec![StmtParam::external_long_data(ParamType::Blob)].into()
+        )]);
+        let mut results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+        let err = results.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Driver(DriverError::Stmt(StmtError::ExternalLongDataInStream))
+        ));
+        drop(results);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_rows_with_long_data() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        conn.query_drop("CREATE TEMPORARY TABLE t_stream_long (val LONGBLOB)")
+            .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_stream_long (val) VALUES (?)")
+            .await?;
+
+        let params = stream::iter([
+            Ok(
+                vec![StmtParam::from(Param::blob(b"a".as_slice())).long_data(LongDataMode::Always)]
+                    .into(),
+            ),
+            Ok(
+                vec![StmtParam::from(Param::blob(b"b".as_slice())).long_data(LongDataMode::Always)]
+                    .into(),
+            ),
+        ]);
+        let results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+        assert_eq!(drain_stmt_stream(results).await?, 2);
+
+        let rows: Vec<(Vec<u8>,)> = conn.query("SELECT val FROM t_stream_long").await?;
+        assert_eq!(rows, vec![(b"a".to_vec(),), (b"b".to_vec(),)]);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_rows_with_unit_results() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        conn.query_drop(
+            "CREATE TEMPORARY TABLE t_stream_units (id INT AUTO_INCREMENT PRIMARY KEY, v INT)",
+        )
+        .await?;
+        let stmt = conn
+            .prep("INSERT INTO t_stream_units (v) VALUES (?)")
+            .await?;
+
+        let params = stream::iter([
+            Ok(vec![StmtParam::from(Param::int(1))].into()),
+            Ok(vec![StmtParam::from(Param::int(2))].into()),
+        ]);
+        let mut results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+
+        let mut units = Vec::new();
+        while let Some(unit) = results.next().await {
+            units.push(unit?);
+        }
+        assert_eq!(units.len(), 2);
+        assert!(units.iter().all(|unit| unit.id() != 0));
+        assert_eq!(
+            units.iter().map(|unit| unit.affected_rows()).sum::<u64>(),
+            2
+        );
+        drop(results);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_rows_without_params() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT 1").await?;
+
+        let params = stream::iter([Ok(vec![].into()), Ok(vec![].into())]);
+        let results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+        assert_eq!(drain_stmt_stream(results).await?, 2);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_stream_prepared_rows_with_borrowed_params() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+
+        let values = [Value::from("a"), Value::from("b")];
+        let params = stream::iter(
+            values
+                .iter()
+                .map(|value| Ok(vec![StmtParam::from(value)].into())),
+        );
+        let results = conn
+            .exec_prepared_stream(&stmt, params, ExecStreamOptions::default())
+            .await?;
+        assert_eq!(drain_stmt_stream(results).await?, 2);
+
+        conn.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_exec_prepared_with_reused_types() -> super::Result<()> {
+        let mut conn = Conn::new(get_opts()).await?;
+        let stmt = conn.prep("SELECT ?").await?;
+        let budget = conn.max_allowed_packet();
+        let flavor = conn.server_flavor();
+
+        let mut builder = StmtExecuteRequestBuilder::new(
+            budget,
+            stmt.num_params(),
+            conn.query_attributes_enabled(),
+        )?
+        .server_flavor(flavor);
+        builder.add_param(Param::int(1).into())?;
+        let first = builder.build(stmt.id())?;
+        let metadata = first.metadata().clone();
+        let result = conn.exec_prepared(&stmt, first).await?;
+        drop(result);
+
+        let mut builder = StmtExecuteRequestBuilder::new(
+            budget,
+            stmt.num_params(),
+            conn.query_attributes_enabled(),
+        )?
+        .server_flavor(flavor);
+        builder.assume_types(&metadata)?;
+        builder.add_param(Param::int(2).into())?;
+        let second = builder.build(stmt.id())?;
+        assert_eq!(second.body()[11], 0);
+
+        let mut result = conn.exec_prepared(&stmt, second).await?;
+        let value: i64 = from_row(result.next().await?.unwrap());
+        assert_eq!(value, 2);
+        drop(result);
+
+        conn.disconnect().await?;
+        Ok(())
     }
 
     #[cfg(feature = "nightly")]

@@ -6,10 +6,12 @@
 // option. All files in the project carrying such notice may not be copied,
 // modified, or distributed except according to those terms.
 
+use futures_core::Stream;
 use futures_util::FutureExt;
 use mysql_common::{
     constants::{MariadbCapabilities, MAX_PAYLOAD_LEN},
     io::ParseBuf,
+    packets::BulkParam,
     proto::{Binary, Text},
     row::RowDeserializer,
     value::ServerSide,
@@ -19,7 +21,10 @@ use std::{fmt, sync::Arc};
 
 use self::{
     query_result::QueryResult,
-    stmt::Statement,
+    stmt::{
+        BulkResultStream, BulkStreamOptions, ExecStreamOptions, Statement, StmtParams,
+        StmtResultStream,
+    },
     transaction::{Transaction, TxStatus},
 };
 
@@ -103,11 +108,22 @@ impl Conn {
     /// won't rollback existing transaction. Another difference, is that this function
     /// won't ignore non-fatal errors.
     pub(crate) async fn clean_dirty(&mut self) -> Result<()> {
+        self.clean_dirty_except(None).await
+    }
+
+    /// Same as [`Conn::clean_dirty`], but keeps pending long data for `keep_long_data_for`.
+    ///
+    /// Used by execute paths: manually sent long data belongs to the statement being executed.
+    pub(crate) async fn clean_dirty_except(
+        &mut self,
+        keep_long_data_for: Option<u32>,
+    ) -> Result<()> {
         self.drop_result().await?;
         if self.get_tx_status() == TxStatus::RequiresRollback {
             self.rollback_transaction().await?;
         }
-        Ok(())
+        self.clean_pending_long_data_except(keep_long_data_for)
+            .await
     }
 
     /// Low level function that performs a text query.
@@ -185,6 +201,49 @@ pub trait Queryable: Send {
     where
         Q: StatementLike + 's,
         P: Into<Params>;
+
+    /// Executes a stream of parameter rows for `stmt`.
+    ///
+    /// Each item is one complete [`StmtParams`] row (statement parameters plus optional named
+    /// query attributes), so a row is either valid as a whole or rejected. The driver builds the
+    /// `COM_STMT_EXECUTE` request, sends `LongDataMode::Auto` and `LongDataMode::Always` values via
+    /// `COM_STMT_SEND_LONG_DATA`, and drains result sets. `LongDataMode::External` rows are
+    /// rejected because the stream has no way to send their chunks beforehand. Empty rows are
+    /// valid for statements without parameters. Query attributes require a negotiated
+    /// `CLIENT_QUERY_ATTRIBUTES` capability.
+    ///
+    /// Returns a lazy [`StmtResultStream`]. Rows are not sent until the stream is polled;
+    /// consume it to completion or call [`StmtResultStream::finish`]. Dropping it cancels the
+    /// remaining work: already executed rows are not rolled back, and dropping it while a MySQL
+    /// command is in flight leaves the connection unusable.
+    ///
+    /// Any [`Error`] produced by the input stream itself is returned as-is.
+    fn exec_prepared_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: ExecStreamOptions,
+    ) -> BoxFuture<'a, StmtResultStream<'a>>
+    where
+        S: Stream<Item = Result<StmtParams<'a>>> + Send + 'a;
+
+    /// Executes a stream of bulk rows for `stmt` (MariaDB only).
+    ///
+    /// Each item is one row. Rows are batched by the driver according to
+    /// `max_allowed_packet`; when `options.unit_results` is set, the returned stream yields
+    /// [`UnitResult`](crate::UnitResult) values. The returned stream is lazy: consume it or call
+    /// [`BulkResultStream::finish`]. Dropping it cancels the remaining work; completed batches
+    /// are not rolled back, and dropping it during an in-flight command leaves the connection
+    /// unusable. With `unit_results == false` the stream yields no items but must still be polled
+    /// (or finished) to execute the rows.
+    fn exec_bulk_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: BulkStreamOptions,
+    ) -> BoxFuture<'a, BulkResultStream<'a>>
+    where
+        S: Stream<Item = Result<Vec<BulkParam<'a>>>> + Send + 'a;
 
     /// Performs the given query and collects the first result set.
     ///
@@ -532,6 +591,30 @@ impl Queryable for Conn {
         .boxed()
     }
 
+    fn exec_prepared_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: ExecStreamOptions,
+    ) -> BoxFuture<'a, StmtResultStream<'a>>
+    where
+        S: Stream<Item = Result<StmtParams<'a>>> + Send + 'a,
+    {
+        self.exec_prepared_stream_impl(stmt, stream, options)
+    }
+
+    fn exec_bulk_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: BulkStreamOptions,
+    ) -> BoxFuture<'a, BulkResultStream<'a>>
+    where
+        S: Stream<Item = Result<Vec<BulkParam<'a>>>> + Send + 'a,
+    {
+        self.exec_bulk_stream_impl(stmt, stream, options)
+    }
+
     fn exec_batch<'a: 'b, 'b, S, P, I>(&'a mut self, stmt: S, params_iter: I) -> BoxFuture<'b, ()>
     where
         S: StatementLike + 'b,
@@ -598,6 +681,30 @@ impl Queryable for Transaction<'_> {
         self.0.as_mut().exec_iter(stmt, params)
     }
 
+    fn exec_prepared_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: ExecStreamOptions,
+    ) -> BoxFuture<'a, StmtResultStream<'a>>
+    where
+        S: Stream<Item = Result<StmtParams<'a>>> + Send + 'a,
+    {
+        self.0.as_mut().exec_prepared_stream(stmt, stream, options)
+    }
+
+    fn exec_bulk_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: BulkStreamOptions,
+    ) -> BoxFuture<'a, BulkResultStream<'a>>
+    where
+        S: Stream<Item = Result<Vec<BulkParam<'a>>>> + Send + 'a,
+    {
+        self.0.as_mut().exec_bulk_stream(stmt, stream, options)
+    }
+
     fn exec_batch<'a: 'b, 'b, S, P, I>(&'a mut self, stmt: S, params_iter: I) -> BoxFuture<'b, ()>
     where
         S: StatementLike + 'b,
@@ -647,6 +754,30 @@ impl<'c, 't: 'c> Queryable for Connection<'c, 't> {
         P: Into<Params>,
     {
         self.as_mut().exec_iter(stmt, params)
+    }
+
+    fn exec_prepared_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: ExecStreamOptions,
+    ) -> BoxFuture<'a, StmtResultStream<'a>>
+    where
+        S: Stream<Item = Result<StmtParams<'a>>> + Send + 'a,
+    {
+        self.as_mut().exec_prepared_stream(stmt, stream, options)
+    }
+
+    fn exec_bulk_stream<'a, S>(
+        &'a mut self,
+        stmt: &'a Statement,
+        stream: S,
+        options: BulkStreamOptions,
+    ) -> BoxFuture<'a, BulkResultStream<'a>>
+    where
+        S: Stream<Item = Result<Vec<BulkParam<'a>>>> + Send + 'a,
+    {
+        self.as_mut().exec_bulk_stream(stmt, stream, options)
     }
 
     fn exec_batch<'a: 'b, 'b, S, P, I>(&'a mut self, stmt: S, params_iter: I) -> BoxFuture<'b, ()>

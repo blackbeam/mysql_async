@@ -13,7 +13,8 @@ pub mod tls;
 use mysql_common::{
     auth::plugins::{self, PluginInitError},
     named_params::MixedParamsError,
-    packets::{BulkExecuteRequestBuilderError, BulkExecuteRequestError},
+    packets::{BulkExecuteError, StmtExecuteError},
+    param::ParamError,
     params::{MissingNamedParameterError, ParamsError},
     proto::codec::error::PacketCodecError,
     row::Row,
@@ -136,20 +137,6 @@ pub enum DriverError {
     #[error("`SET TRANSACTION READ (ONLY|WRITE)' is not supported in your MySQL version.")]
     ReadOnlyTransNotSupported,
 
-    #[error(
-        "Statement takes {} parameters but {} was supplied.",
-        required,
-        supplied
-    )]
-    StmtParamsMismatch { required: u16, supplied: usize },
-
-    #[error(
-        "MySQL supports up to {} parameters but {} was supplied.",
-        MAX_STATEMENT_PARAMS,
-        supplied
-    )]
-    StmtParamsNumberExceedsLimit { supplied: usize },
-
     #[error("Unexpected packet.")]
     UnexpectedPacket { payload: Vec<u8> },
 
@@ -200,8 +187,58 @@ pub enum DriverError {
     #[error("Authentication plugin error: {}", _0)]
     AuthPlugin(#[source] plugins::Error),
 
+    #[error(transparent)]
+    Stmt(#[from] StmtError),
+}
+
+/// Errors related to prepared statements and their execution.
+#[derive(Debug, Error)]
+pub enum StmtError {
+    #[error("Statement parameter error: {}", _0)]
+    Param(#[source] ParamError),
+
+    #[error("Statement execute error: {}", _0)]
+    Execute(#[source] StmtExecuteError),
+
     #[error("Bulk execute error: {}", _0)]
-    BulkExecute(BulkExecuteRequestError),
+    Bulk(#[source] BulkExecuteError),
+
+    #[error("Bulk execute is not supported by this server")]
+    BulkNotSupported,
+
+    #[error("Bulk unit results are not supported by this server")]
+    BulkUnitResultsNotSupported,
+
+    #[error("Bulk execute requires a statement with at least one parameter")]
+    BulkNoParams,
+
+    #[error(
+        "Statement belongs to connection {} but is used on connection {}",
+        statement_connection,
+        connection
+    )]
+    FromDifferentConnection {
+        statement_connection: u32,
+        connection: u32,
+    },
+
+    #[error("Cursor flags are not supported by this driver")]
+    CursorNotSupported,
+
+    #[error("CLIENT_QUERY_ATTRIBUTES packet layout does not match the negotiated capability")]
+    InvalidQueryAttributesLayout,
+
+    #[error("Long data state does not match External parameters of the request")]
+    LongDataStateMismatch,
+
+    #[error("A parameter is marked External but no long data was sent")]
+    ExternalLongDataNotSent,
+
+    #[error("Parameter index {index} is out of bounds for a statement with {count} parameters")]
+    InvalidParamIndex { index: u16, count: u16 },
+
+    #[error("External long data is not supported in exec_prepared_stream")]
+    ExternalLongDataInStream,
 }
 
 impl From<PluginInitError> for DriverError {
@@ -220,18 +257,21 @@ impl From<plugins::Error> for DriverError {
     }
 }
 
-impl From<BulkExecuteRequestBuilderError> for DriverError {
-    fn from(value: BulkExecuteRequestBuilderError) -> Self {
-        match value {
-            BulkExecuteRequestBuilderError::Request(x) => Self::from(x),
-            BulkExecuteRequestBuilderError::Params(x) => Self::from(x),
-        }
+impl From<BulkExecuteError> for StmtError {
+    fn from(value: BulkExecuteError) -> Self {
+        Self::Bulk(value)
     }
 }
 
-impl From<BulkExecuteRequestError> for DriverError {
-    fn from(value: BulkExecuteRequestError) -> Self {
-        Self::BulkExecute(value)
+impl From<BulkExecuteError> for DriverError {
+    fn from(value: BulkExecuteError) -> Self {
+        Self::Stmt(value.into())
+    }
+}
+
+impl From<BulkExecuteError> for Error {
+    fn from(value: BulkExecuteError) -> Self {
+        DriverError::from(value).into()
     }
 }
 
@@ -358,6 +398,48 @@ impl From<MixedParamsError> for Error {
 impl From<ParamsError> for DriverError {
     fn from(value: ParamsError) -> Self {
         Self::Params(value)
+    }
+}
+
+impl From<ParamError> for StmtError {
+    fn from(value: ParamError) -> Self {
+        Self::Param(value)
+    }
+}
+
+impl From<StmtExecuteError> for StmtError {
+    fn from(value: StmtExecuteError) -> Self {
+        Self::Execute(value)
+    }
+}
+
+impl From<ParamError> for DriverError {
+    fn from(value: ParamError) -> Self {
+        Self::Stmt(value.into())
+    }
+}
+
+impl From<StmtExecuteError> for DriverError {
+    fn from(value: StmtExecuteError) -> Self {
+        Self::Stmt(value.into())
+    }
+}
+
+impl From<ParamError> for Error {
+    fn from(value: ParamError) -> Self {
+        DriverError::from(value).into()
+    }
+}
+
+impl From<StmtExecuteError> for Error {
+    fn from(value: StmtExecuteError) -> Self {
+        DriverError::from(value).into()
+    }
+}
+
+impl From<StmtError> for Error {
+    fn from(value: StmtError) -> Self {
+        DriverError::from(value).into()
     }
 }
 

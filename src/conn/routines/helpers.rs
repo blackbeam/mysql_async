@@ -4,10 +4,8 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use mysql_common::{
-    constants::MAX_PAYLOAD_LEN,
     io::{ParseBuf, ReadMysqlExt},
-    packets::{ComStmtSendLongData, LocalInfilePacket},
-    value::Value,
+    packets::LocalInfilePacket,
 };
 
 use crate::{
@@ -15,35 +13,8 @@ use crate::{
 };
 
 impl Conn {
-    /// Helper, that sends all `Value::Bytes` in the given list of parameters as long data.
-    pub(super) async fn send_long_data<'a, I>(
-        &mut self,
-        statement_id: u32,
-        params: I,
-    ) -> crate::Result<()>
-    where
-        I: Iterator<Item = &'a Value>,
-    {
-        for (i, value) in params.enumerate() {
-            if let Value::Bytes(bytes) = value {
-                let chunks = bytes.chunks(MAX_PAYLOAD_LEN - 6);
-                let chunks = chunks.chain(if bytes.is_empty() {
-                    Some(&[][..])
-                } else {
-                    None
-                });
-                for chunk in chunks {
-                    let com = ComStmtSendLongData::new(statement_id, i as u16, chunk);
-                    self.write_command(&com).await?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     /// Will read result set and write pending result into `self` (if any).
-    pub(super) async fn read_result_set<P>(
+    pub(crate) async fn read_result_set<P>(
         &mut self,
         is_first_result_set: bool,
         stmt: Option<&Statement>,
