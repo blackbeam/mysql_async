@@ -80,6 +80,12 @@ impl Default for BufferPool {
 #[derive(Debug)]
 pub struct PooledBuf(Vec<u8>, Arc<BufferPool>);
 
+impl PooledBuf {
+    pub(crate) fn from_vec(buf: Vec<u8>) -> Self {
+        Self(buf, crate::buffer_pool().clone())
+    }
+}
+
 impl AsMut<Vec<u8>> for PooledBuf {
     fn as_mut(&mut self) -> &mut Vec<u8> {
         &mut self.0

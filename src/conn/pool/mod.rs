@@ -379,7 +379,7 @@ impl Drop for Conn {
 
         if let Some(mut pool) = self.inner.pool.take() {
             pool.return_conn(self.take());
-        } else if self.inner.stream.is_some() && !self.inner.disconnected {
+        } else if self.inner.stream.is_some() {
             crate::conn::disconnect(self.take());
         }
     }

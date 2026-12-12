@@ -531,7 +531,8 @@ pub use self::error::tls::TlsError;
 
 #[doc(inline)]
 pub use self::error::{
-    DriverError, Error, IoError, LocalInfileError, ParseError, Result, ServerError, UrlError,
+    DriverError, Error, IoError, LocalInfileError, ParseError, Result, ServerError, StmtError,
+    UrlError,
 };
 
 #[doc(inline)]
@@ -577,6 +578,24 @@ pub use mysql_common::proto::codec::Compression;
 
 #[doc(inline)]
 pub use mysql_common::row::Row;
+
+#[doc(inline)]
+pub use mysql_common::packets::{
+    BulkExecuteError, BulkExecuteRequest, BulkExecuteRequestBuilder, BulkParam, LongDataMode,
+    StmtExecuteError, StmtParam,
+};
+
+#[doc(inline)]
+pub use mysql_common::param::{Param, ParamData, ParamError, ParamType, ServerFlavor};
+
+#[doc(inline)]
+pub use self::conn::PreparedExecutor;
+
+#[doc(inline)]
+pub use self::queryable::stmt::{
+    BulkResultSet, BulkResultStream, BulkStreamItem, BulkStreamOptions, BulkSummary,
+    ExecStreamOptions, StmtParams, StmtResultStream, TypeReuse, UnitResult,
+};
 
 #[doc(inline)]
 pub use mysql_common::params::Params;

@@ -11,7 +11,7 @@ use mysql_common::row::convert::FromRowError;
 use std::{borrow::Cow, fmt, marker::PhantomData, result::Result as StdResult, sync::Arc};
 
 use crate::{
-    conn::{routines::NextSetRoutine, PendingResult},
+    conn::PendingResult,
     connection_like::Connection,
     error::*,
     prelude::{FromRow, Protocol},
@@ -43,6 +43,11 @@ impl ResultSetMeta {
 /// Represents an asynchronous query result, that may not be fully consumed.
 ///
 /// # Note
+///
+/// A `QueryResult` may be dropped between rows; the connection remains usable and
+/// the remaining result set is drained before the next command. Dropping a future
+/// in the middle of an active single-row read may instead discard the transport
+/// (see [`Conn::is_disconnected`]).
 ///
 /// Unconsumed query results are dropped implicitly when corresponding connection
 /// is dropped or queried. Also note, that in this case all remaining errors will be
@@ -116,50 +121,51 @@ where
         !self.has_rows() && !self.conn.more_results_exists()
     }
 
-    /// Low-level function that reads a result set row.
+    /// Reads the next row or advances to the next result set within one exchange.
     ///
-    /// Returns `None` if there are no more rows in the current set.
-    async fn next_row(&mut self, columns: Arc<[Column]>) -> crate::Result<Option<Row>> {
-        let mut row = None;
+    /// The transport is returned to the connection only after either a complete row or the
+    /// complete metadata/error of the next result set has been stored.
+    async fn next_row_or_next_set2(
+        &mut self,
+        columns: Arc<[Column]>,
+    ) -> crate::Result<Option<Row>> {
+        self.conn
+            .as_mut()
+            .exchange_unchecked(async |exchange| {
+                if columns.is_empty() {
+                    exchange.set_pending_result(None)?;
+                } else {
+                    let packet = match exchange.read_packet().await {
+                        Ok(packet) => packet,
+                        Err(Error::Server(err)) => {
+                            exchange.set_pending_result(None)?;
+                            return Err(Error::Server(err));
+                        }
+                        Err(err) => return Err(err),
+                    };
 
-        if columns.is_empty() {
-            // Empty, but not yet consumed result set.
-            self.conn.as_mut().set_pending_result(None)?;
-        } else {
-            // Not yet consumed non-empty result set.
-            let packet = match self.conn.as_mut().read_packet().await {
-                Ok(packet) => packet,
-                Err(err) => {
-                    // Next row contained an error. No more data will follow.
-                    self.conn.as_mut().set_pending_result(None)?;
-                    return Err(err);
+                    if P::is_last_result_set_packet(exchange.conn().capabilities(), &packet) {
+                        exchange.set_pending_result(None)?;
+                    } else {
+                        return Ok(Some(P::read_result_set_row(&packet, columns)?));
+                    }
                 }
-            };
 
-            if P::is_last_result_set_packet(self.conn.capabilities(), &packet) {
-                // `packet` is a result set terminator.
-                self.conn.as_mut().set_pending_result(None)?;
-            } else {
-                // `packet` is a result set row.
-                row = Some(P::read_result_set_row(&packet, columns)?);
-            }
-        }
+                if exchange.conn().more_results_exists() {
+                    #[cfg(feature = "tracing")]
+                    let span = tracing::debug_span!(
+                        "mysql_async::next_set",
+                        mysql_async.connection.id = exchange.conn().id()
+                    );
+                    let fut = async { exchange.read_result_set::<P>(false, None).await };
+                    #[cfg(feature = "tracing")]
+                    let fut = instrument_result!(fut, span);
+                    fut.await?;
+                }
 
-        Ok(row)
-    }
-
-    /// Low-level function that jumps to the next result set.
-    ///
-    /// Returns `false` if there are no more result sets.
-    async fn next_set(&mut self) -> crate::Result<bool> {
-        if self.conn.more_results_exists() {
-            // More data will follow.
-            self.conn
-                .as_mut()
-                .routine(NextSetRoutine::<P>::new())
-                .await?;
-        }
-        Ok(self.conn.has_pending_result())
+                Ok(None)
+            })
+            .await
     }
 
     /// Low-level function that reads a next row and tries to jump
@@ -168,20 +174,6 @@ where
         let columns = meta.columns().clone();
 
         self.next_row_or_next_set2(columns).await
-    }
-
-    /// Low-level function that reads a next row and tries to jump
-    /// to the next result set if the current one is exhausted.
-    async fn next_row_or_next_set2(
-        &mut self,
-        columns: Arc<[Column]>,
-    ) -> crate::Result<Option<Row>> {
-        if let Some(row) = self.next_row(columns).await? {
-            Ok(Some(row))
-        } else {
-            self.next_set().await?;
-            Ok(None)
-        }
     }
 
     /// Skips the taken result set.

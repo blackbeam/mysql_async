@@ -6,10 +6,9 @@
 // option. All files in the project carrying such notice may not be copied,
 // modified, or distributed except according to those terms.
 
-pub use self::{read_packet::ReadPacket, write_packet::WritePacket};
-
 use bytes::BytesMut;
 use futures_core::{ready, stream};
+use futures_sink::Sink;
 use mysql_common::proto::codec::{error::PacketCodecError, PacketCodec as PacketCodecInner};
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt;
@@ -60,9 +59,7 @@ macro_rules! with_interrupted {
     };
 }
 
-mod read_packet;
 mod socket;
-mod write_packet;
 
 #[derive(Debug)]
 pub struct PacketCodec {
@@ -503,6 +500,55 @@ impl Stream {
             codec.get_mut().check().await?;
         }
         Ok(())
+    }
+
+    /// Reads one packet, activating the metadata limit only while the stream is being polled.
+    ///
+    /// The previous limit is restored before returning `Pending`, `Ready(Ok)` or `Ready(Err)`.
+    pub(crate) async fn read_packet(
+        &mut self,
+        metadata_limit: Option<usize>,
+    ) -> std::result::Result<PooledBuf, IoError> {
+        std::future::poll_fn(|cx| {
+            let previous_limit = self.set_metadata_limit(metadata_limit);
+            let result = stream::Stream::poll_next(Pin::new(&mut *self), cx);
+            self.set_metadata_limit(previous_limit);
+            match ready!(result) {
+                Some(Ok(packet)) => Poll::Ready(Ok(packet)),
+                Some(Err(err)) => Poll::Ready(Err(err)),
+                None => Poll::Ready(Err(IoError::Io(io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed",
+                )))),
+            }
+        })
+        .await
+    }
+
+    /// Writes and flushes one packet. The packet is handed to the codec only once, even if
+    /// flushing yields `Pending`.
+    pub(crate) async fn write_packet(
+        &mut self,
+        data: PooledBuf,
+    ) -> std::result::Result<(), IoError> {
+        let mut data = Some(data);
+        std::future::poll_fn(|cx| {
+            let Some(codec) = self.codec.as_mut() else {
+                return Poll::Ready(Err(IoError::Io(io::Error::new(
+                    NotConnected,
+                    "connection closed",
+                ))));
+            };
+            if data.is_some() {
+                ready!(Pin::new(codec.as_mut()).poll_ready(cx))?;
+            }
+            if let Some(data) = data.take() {
+                Pin::new(codec.as_mut()).start_send(data)?;
+            }
+            ready!(Pin::new(codec.as_mut()).poll_flush(cx))?;
+            Poll::Ready(Ok(()))
+        })
+        .await
     }
 
     pub(crate) async fn close(mut self) -> std::result::Result<(), IoError> {

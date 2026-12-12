@@ -154,7 +154,10 @@ impl Drop for GetConnState {
             // Remove the waker from the pool's waitlist in case this task was
             // woken by another waker, like from tokio::time::timeout.
             pool.unqueue(self.queue_id);
-            if let GetConnInner::Connecting(..) = self.inner {
+            if matches!(
+                self.inner,
+                GetConnInner::Connecting(..) | GetConnInner::Checking(..)
+            ) {
                 pool.cancel_connection();
             }
         }

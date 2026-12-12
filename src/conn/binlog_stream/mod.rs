@@ -14,18 +14,16 @@ use mysql_common::{
         EventStreamReader,
     },
     io::ParseBuf,
-    packets::{ComRegisterSlave, ErrPacket, NetworkStreamTerminator, OkPacketDeserializer},
+    packets::{ErrPacket, NetworkStreamTerminator, OkPacketDeserializer},
 };
 
 use std::{
-    future::Future,
     io::{Cursor, ErrorKind},
     pin::Pin,
     task::{Context, Poll},
 };
 
-use crate::{connection_like::ConnectionInner, queryable::Queryable};
-use crate::{error::DriverError, io::ReadPacket, Conn, Error, IoError, Result};
+use crate::{error::DriverError, Conn, Error, IoError, Result};
 
 use self::request::BinlogStreamRequest;
 
@@ -41,27 +39,24 @@ impl super::Conn {
         request: BinlogStreamRequest<'_>,
     ) -> Result<BinlogStream> {
         self.request_binlog(request).await?;
-
         Ok(BinlogStream::new(self))
     }
 
-    async fn register_as_slave(
-        &mut self,
-        com_register_slave: ComRegisterSlave<'_>,
-    ) -> crate::Result<()> {
-        self.query_drop("SET @master_binlog_checksum='ALL'").await?;
-        self.write_command(&com_register_slave).await?;
-
-        // Server will respond with OK.
-        self.read_packet().await?;
-
-        Ok(())
-    }
-
     async fn request_binlog(&mut self, request: BinlogStreamRequest<'_>) -> crate::Result<()> {
-        self.register_as_slave(request.register_slave).await?;
-        self.write_command(&request.binlog_request.as_cmd()).await?;
-        Ok(())
+        self.exchange_clean(async |exchange| {
+            exchange
+                .query_drop_unchecked(b"SET @master_binlog_checksum='ALL'")
+                .await?;
+            exchange
+                .write_command_unchecked(&request.register_slave)
+                .await?;
+            exchange.read_packet().await?;
+            exchange
+                .write_command_unchecked(&request.binlog_request.as_cmd())
+                .await?;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -69,18 +64,26 @@ impl super::Conn {
 ///
 /// Stream initialization is lazy, i.e. binlog won't be requested until this stream is polled.
 pub struct BinlogStream {
-    read_packet: ReadPacket<'static, 'static>,
+    conn: Option<Conn>,
     esr: EventStreamReader,
     // TODO: Use 'static reader here (requires impl on the mysql_common side).
     /// Uncompressed Transaction_payload_event we are iterating over (if any).
     tpe: Option<Cursor<Vec<u8>>>,
 }
 
+impl Drop for BinlogStream {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            conn.inner.stream = None;
+        }
+    }
+}
+
 impl BinlogStream {
     /// `conn` is a `Conn` with `request_binlog` executed on it.
     pub(super) fn new(conn: Conn) -> Self {
         BinlogStream {
-            read_packet: ReadPacket::new(conn),
+            conn: Some(conn),
             esr: EventStreamReader::new(Version4),
             tpe: None,
         }
@@ -93,23 +96,17 @@ impl BinlogStream {
 
     /// Closes the stream's `Conn`. Additionally, the connection is dropped, so its associated
     /// pool (if any) will regain a connection slot.
-    pub async fn close(self) -> Result<()> {
-        match self.read_packet.conn.inner {
-            // `close_conn` requires ownership of `Conn`. That's okay, because
-            // `BinLogStream`'s connection is always owned.
-            ConnectionInner::Conn(conn) => {
-                if let Err(Error::Io(IoError::Io(ref error))) = conn.close_conn().await {
+    pub async fn close(mut self) -> Result<()> {
+        if let Some(conn) = self.conn.take() {
+            match conn.close_conn().await {
+                Err(Error::Io(IoError::Io(ref error))) if error.kind() == ErrorKind::BrokenPipe => {
                     // If the binlog was requested with the flag BINLOG_DUMP_NON_BLOCK,
                     // the connection's file handler will already have been closed (EOF).
-                    if error.kind() == ErrorKind::BrokenPipe {
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
+                result => result?,
             }
-            ConnectionInner::ConnMut(_) => {}
-            ConnectionInner::Tx(_) => {}
         }
-
         Ok(())
     }
 }
@@ -134,16 +131,19 @@ impl futures_core::stream::Stream for BinlogStream {
             }
         }
 
-        let packet = match ready!(Pin::new(&mut self.read_packet).poll(cx)) {
-            Ok(packet) => packet,
-            Err(err) => return Poll::Ready(Some(Err(err.into()))),
+        let conn = self.conn.as_mut().unwrap();
+        let packet = match ready!(Pin::new(conn.inner.stream.as_mut().unwrap()).poll_next(cx)) {
+            Some(Ok(packet)) => packet,
+            Some(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
+            None => return Poll::Ready(Some(Err(DriverError::ConnectionClosed.into()))),
         };
+        conn.inner.last_io = std::time::Instant::now();
 
         let first_byte = packet.first().copied();
 
         if first_byte == Some(255) {
             if let Ok(ErrPacket::Error(err)) =
-                ParseBuf(&packet).parse(self.read_packet.conn_ref().capabilities())
+                ParseBuf(&packet).parse(self.conn.as_ref().unwrap().capabilities())
             {
                 return Poll::Ready(Some(Err(From::from(err))));
             }
@@ -153,7 +153,7 @@ impl futures_core::stream::Stream for BinlogStream {
             && packet.len() < 8
             && ParseBuf(&packet)
                 .parse::<OkPacketDeserializer<NetworkStreamTerminator>>(
-                    self.read_packet.conn_ref().capabilities(),
+                    self.conn.as_ref().unwrap().capabilities(),
                 )
                 .is_ok()
         {

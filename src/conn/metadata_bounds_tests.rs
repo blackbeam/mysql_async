@@ -11,7 +11,6 @@
 
 use std::{future::Future, sync::Arc, time::Duration};
 
-use futures_util::FutureExt;
 use mysql_common::{
     constants::{CapabilityFlags, ColumnType, Command, MariadbCapabilities},
     packets::{ErrPacket, ProgressReport},
@@ -23,11 +22,8 @@ use tokio::{
 };
 
 use crate::{
-    error::IoError,
-    io::{ReadPacket, Stream},
-    prelude::Queryable,
-    queryable::stmt::StmtInner,
-    BinaryProtocol, Column, Conn, DriverError, Error, OptsBuilder, Statement,
+    error::IoError, io::Stream, prelude::Queryable, queryable::stmt::StmtInner, BinaryProtocol,
+    Column, Conn, DriverError, Error, OptsBuilder, Statement,
 };
 
 const PACKET_LIMIT: usize = 1024;
@@ -63,8 +59,6 @@ async fn pair(opts: OptsBuilder) -> (Conn, TcpStream) {
         conn.setup_stream().unwrap();
         conn.inner.capabilities = capabilities();
         conn.inner.handshake_complete = true;
-        // Synthetic connections must not spawn cleanup traffic when the test drops them.
-        conn.inner.disconnected = true;
         (conn, peer.unwrap().0)
     })
     .await
@@ -154,6 +148,35 @@ async fn enormous_result_counts_are_rejected() {
         ));
         assert!(conn.is_disconnected());
     }
+}
+
+/// Scenario: a ping future is cancelled after the command was written but before the response.
+/// Guarantees: the transport is discarded, no further command is written, and the next command
+/// fails with `ConnectionClosed`.
+#[tokio::test]
+async fn cancelled_ping_discards_transport() {
+    let (mut conn, mut peer) = pair(OptsBuilder::default()).await;
+    deadline(async {
+        tokio::select! {
+            _ = async {
+                let request = request(&mut peer).await;
+                assert_eq!(request[0], Command::COM_PING as u8);
+                std::future::pending::<()>().await;
+            } => unreachable!("peer should stay pending"),
+            _ = async {
+                conn.ping().await.unwrap();
+                unreachable!("ping must stay pending");
+            } => unreachable!("ping should stay pending"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+    })
+    .await;
+
+    assert!(conn.is_disconnected());
+    let err = conn.ping().await.unwrap_err();
+    assert!(matches!(err, Error::Driver(DriverError::ConnectionClosed)));
+    let mut byte = [0_u8; 1];
+    assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
 }
 
 /// Scenario: either prepare count is excessive, including a valid parameter block before it.
@@ -249,7 +272,7 @@ async fn control_errors_preserve_connection() {
                     assert_eq!(error.message, "x".repeat(64));
                     assert!(!conn.is_disconnected());
                     conn.ping().await.unwrap();
-                    conn.inner.disconnected = true;
+                    conn.disarm();
                 },
                 async {
                     request(&mut peer).await;
@@ -280,10 +303,13 @@ async fn progress_packets_do_not_consume_metadata_budget() {
     let mut progress = Vec::new();
     ErrPacket::Progress(ProgressReport::new(1, 1, 50_000, vec![b'x'; 64])).serialize(&mut progress);
     let (result, ()) = deadline(async {
-        tokio::join!(conn.read_column_defs(1), async {
-            packet(&mut peer, &progress, 0).await;
-            packet(&mut peer, &def, 1).await;
-        })
+        tokio::join!(
+            conn.exchange_unchecked(async |exchange| exchange.read_column_defs(1).await),
+            async {
+                packet(&mut peer, &progress, 0).await;
+                packet(&mut peer, &def, 1).await;
+            }
+        )
     })
     .await;
     assert_eq!(result.unwrap()[0].name_ref(), b"field");
@@ -346,7 +372,7 @@ async fn exact_prepared_block_boundaries_pass() {
             conn.stream_ref().unwrap().get_max_allowed_packet(),
             PACKET_LIMIT
         );
-        conn.inner.disconnected = true;
+        conn.disarm();
     }
 }
 
@@ -400,9 +426,21 @@ async fn data_packet_limit_is_restored() {
     deadline(async {
         tokio::join!(
             async {
-                assert_eq!(conn.read_column_defs(1).await.unwrap().len(), 1);
+                assert_eq!(
+                    conn.exchange_unchecked(async |exchange| exchange.read_column_defs(1).await)
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
                 assert_eq!(conn.stream_mut().unwrap().set_metadata_limit(None), None);
-                assert_eq!(conn.read_packet().await.unwrap().len(), 512);
+                assert_eq!(
+                    conn.exchange_unchecked(async |exchange| exchange.read_packet().await)
+                        .await
+                        .unwrap()
+                        .len(),
+                    512
+                );
             },
             async {
                 packet(&mut peer, &def, 0).await;
@@ -412,44 +450,6 @@ async fn data_packet_limit_is_restored() {
         );
     })
     .await;
-    assert_eq!(
-        conn.stream_ref().unwrap().get_max_allowed_packet(),
-        PACKET_LIMIT
-    );
-}
-
-/// Scenario: a limited read yields Pending and is cancelled, or returns a codec error.
-/// Guarantees: the normal codec limit is restored on both paths, not just success.
-#[tokio::test]
-async fn pending_and_error_restore_packet_limit() {
-    let (mut conn, mut peer) = pair(OptsBuilder::default()).await;
-    assert!(ReadPacket::new(&mut conn)
-        .with_metadata_limit(Some(8))
-        .now_or_never()
-        .is_none());
-    assert_eq!(conn.stream_mut().unwrap().set_metadata_limit(None), None);
-    assert_eq!(
-        conn.stream_ref().unwrap().get_max_allowed_packet(),
-        PACKET_LIMIT
-    );
-    deadline(async {
-        tokio::join!(
-            async {
-                assert_eq!(conn.read_packet().await.unwrap().len(), 64);
-                assert!(ReadPacket::new(&mut conn)
-                    .with_metadata_limit(Some(8))
-                    .await
-                    .is_err());
-            },
-            async {
-                packet(&mut peer, &[42; 64], 0).await;
-                header(&mut peer, 64, 1).await;
-                peer.write_all(&[42]).await.unwrap();
-            }
-        );
-    })
-    .await;
-    assert_eq!(conn.stream_mut().unwrap().set_metadata_limit(None), None);
     assert_eq!(
         conn.stream_ref().unwrap().get_max_allowed_packet(),
         PACKET_LIMIT
@@ -469,13 +469,16 @@ async fn regular_packet_limit_still_applies() {
         let (mut conn, mut peer) =
             pair(OptsBuilder::default().max_metadata_bytes(Some(budget))).await;
         let (result, ()) = deadline(async {
-            tokio::join!(conn.read_column_defs(1), async {
-                header(&mut peer, PACKET_LIMIT + 1, 0).await;
-                if let Some(first) = first {
-                    peer.write_all(&[first]).await.unwrap();
+            tokio::join!(
+                conn.exchange_unchecked(async |exchange| exchange.read_column_defs(1).await),
+                async {
+                    header(&mut peer, PACKET_LIMIT + 1, 0).await;
+                    if let Some(first) = first {
+                        peer.write_all(&[first]).await.unwrap();
+                    }
+                    closed(&mut peer).await;
                 }
-                closed(&mut peer).await;
-            })
+            )
         })
         .await;
         let error = result.unwrap_err();
@@ -516,7 +519,7 @@ async fn prepared_results_share_validated_cached_metadata() {
                     assert_eq!(result.columns_ref()[0].name_ref(), b"updated");
                     assert_eq!(result.collect_and_drop::<(i32,)>().await.unwrap(), [(42,)]);
                 }
-                conn.inner.disconnected = true;
+                conn.disarm();
             },
             async {
                 request(&mut peer).await;
@@ -544,8 +547,7 @@ async fn prepared_results_share_validated_cached_metadata() {
 /// Guarantees: caching cannot bypass the count limit or pass mismatched columns to row parsing.
 #[tokio::test]
 async fn skipped_metadata_counts_are_checked() {
-    let mut conn = Conn::empty(OptsBuilder::default().max_metadata_count(Some(2)).into());
-    conn.inner.disconnected = true;
+    let (mut conn, _peer) = pair(OptsBuilder::default().max_metadata_count(Some(2))).await;
     conn.inner
         .mariadb_capabilities
         .insert(MariadbCapabilities::MARIADB_CLIENT_CACHE_METADATA);
@@ -555,14 +557,17 @@ async fn skipped_metadata_counts_are_checked() {
     let stmt = Statement::new(Arc::new(inner), Vec::new());
     let mut huge = count(u64::MAX);
     huge.push(0);
+    let mut exchange = conn.begin_exchange().unwrap();
     assert!(matches!(
-        conn.handle_result_set::<BinaryProtocol>(&huge, Some(&stmt))
+        exchange
+            .handle_result_set::<BinaryProtocol>(&huge, Some(&stmt))
             .await
             .unwrap_err(),
         Error::Driver(DriverError::MetadataCountExceeded { .. })
     ));
     assert!(matches!(
-        conn.handle_result_set::<BinaryProtocol>(&[2, 0], Some(&stmt))
+        exchange
+            .handle_result_set::<BinaryProtocol>(&[2, 0], Some(&stmt))
             .await
             .unwrap_err(),
         Error::Driver(DriverError::MetadataCountMismatch {
@@ -594,7 +599,7 @@ async fn text_result_byte_boundaries() {
                             result.unwrap().collect_and_drop::<(i32,)>().await.unwrap(),
                             [(42,)]
                         );
-                        conn.inner.disconnected = true;
+                        conn.disarm();
                     } else {
                         assert!(matches!(
                             result.err().unwrap(),
@@ -631,20 +636,23 @@ async fn compressed_metadata_limits() {
             .unwrap()
             .compress(crate::Compression::fast());
         let (result, ()) = deadline(async {
-            tokio::join!(conn.read_column_defs(1), async {
-                if limit.is_some() {
-                    peer.write_all(&[1, 0, 0, 0, 9, 0, 0]).await.unwrap();
-                    closed(&mut peer).await;
-                } else {
-                    let mut codec = mysql_common::proto::codec::PacketCodec::default();
-                    codec.compress(crate::Compression::fast());
-                    let mut wire = bytes::BytesMut::new();
-                    codec
-                        .encode(&mut &definition(b"field")[..], &mut wire)
-                        .unwrap();
-                    peer.write_all(&wire).await.unwrap();
+            tokio::join!(
+                conn.exchange_unchecked(async |exchange| exchange.read_column_defs(1).await),
+                async {
+                    if limit.is_some() {
+                        peer.write_all(&[1, 0, 0, 0, 9, 0, 0]).await.unwrap();
+                        closed(&mut peer).await;
+                    } else {
+                        let mut codec = mysql_common::proto::codec::PacketCodec::default();
+                        codec.compress(crate::Compression::fast());
+                        let mut wire = bytes::BytesMut::new();
+                        codec
+                            .encode(&mut &definition(b"field")[..], &mut wire)
+                            .unwrap();
+                        peer.write_all(&wire).await.unwrap();
+                    }
                 }
-            })
+            )
         })
         .await;
         if limit.is_some() {
@@ -720,8 +728,10 @@ async fn ssl_request_advertises_packet_limit() {
         crate::SslOpts::default().with_root_certs(vec![dir.path().join("missing-ca.pem").into()]);
     let (mut conn, mut peer) = pair(OptsBuilder::default().ssl_opts(ssl)).await;
     conn.inner.capabilities.insert(CapabilityFlags::CLIENT_SSL);
+    let mut exchange = conn.begin_exchange().unwrap();
     let (result, response) =
-        deadline(async { tokio::join!(conn.switch_to_ssl_if_needed(), request(&mut peer)) }).await;
+        deadline(async { tokio::join!(exchange.switch_to_ssl_if_needed(), request(&mut peer)) })
+            .await;
     assert!(matches!(result.unwrap_err(), Error::Io(_)));
     assert_eq!(response.len(), 32);
     assert_eq!(
