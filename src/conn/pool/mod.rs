@@ -391,17 +391,21 @@ mod test {
         future::{join_all, select, select_all, try_join_all, Either},
         poll, try_join, FutureExt,
     };
-    use tokio::time::{sleep, timeout};
+    use tokio::{
+        task::yield_now,
+        time::{sleep, timeout},
+    };
     use waker_fn::waker_fn;
 
     use std::{
         future::Future,
         pin::pin,
-        sync::{Arc, OnceLock},
+        sync::{atomic::Ordering, Arc, OnceLock},
         task::{Context, Poll},
         time::Duration,
     };
 
+    use super::ttl_check_inerval::TtlCheckInterval;
     use crate::{
         conn::pool::Pool, opts::PoolOpts, prelude::*, test_misc::get_opts, PoolConstraints, Row,
         TxOpts, Value,
@@ -1211,6 +1215,138 @@ mod test {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    // The tests below drive one interleaving each. `#[tokio::test]` runs on a `current_thread`
+    // runtime, so a spawned or woken task runs only when the test yields, in the order it was
+    // scheduled.
+
+    /// Returns a pool (`min = 0`, `max = 1`) that holds one idle connection.
+    async fn pool_with_one_idle_connection() -> super::Result<Pool> {
+        let pool_opts = PoolOpts::default()
+            .with_constraints(PoolConstraints::new(0, 1).unwrap())
+            // A non-zero TTL keeps up to `max` idle connections (see `PoolOpts::active_bound`).
+            // The pool's own TTL check ticks when it starts, before there is an idle connection,
+            // and not again during a test: the tests run it themselves (see `run_ttl_check`).
+            .with_inactive_connection_ttl(Duration::from_nanos(1))
+            .with_ttl_check_interval(Duration::from_secs(3600))
+            // Without the reset the recycler puts a returned connection back on its next poll.
+            .with_reset_connection(false);
+        let pool = Pool::new(get_opts().pool_opts(pool_opts));
+
+        drop(pool.get_conn().await?);
+        yield_now().await;
+        assert_eq!(ex_field!(pool, available).len(), 1);
+        assert_eq!(ex_field!(pool, exist), 1);
+
+        Ok(pool)
+    }
+
+    /// Does what a tick of the pool's TTL check does.
+    fn run_ttl_check(pool: &Pool) {
+        TtlCheckInterval::new(pool.opts.pool_opts().clone(), pool.inner.clone()).check_ttl();
+    }
+
+    #[tokio::test]
+    async fn should_disconnect_if_new_connection_is_cancelled_while_closing() -> super::Result<()> {
+        let pool = Pool::new(get_opts());
+
+        // A connection is being created, so `exist` is 1.
+        let mut get_conn = Box::pin(pool.get_conn());
+        assert!(poll!(get_conn.as_mut()).is_pending());
+        assert_eq!(ex_field!(pool, exist), 1);
+
+        // `disconnect` closes the pool and signals the recycler.
+        let mut disconnect = pin!(pool.clone().disconnect());
+        assert!(poll!(disconnect.as_mut()).is_pending());
+
+        // The recycler sees the pool closing and waits for `exist` to reach 0.
+        yield_now().await;
+        assert!(!pool.inner.closed.load(Ordering::Acquire));
+
+        // `Pool::cancel_connection` lowers `exist`.
+        drop(get_conn);
+        assert_eq!(ex_field!(pool, exist), 0);
+
+        timeout(Duration::from_secs(5), disconnect)
+            .await
+            .expect("Pool::disconnect did not complete")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_disconnect_if_ttl_check_drops_idle_connection_while_closing(
+    ) -> super::Result<()> {
+        let pool = pool_with_one_idle_connection().await?;
+
+        // `disconnect` closes the pool and signals the recycler.
+        let mut disconnect = pin!(pool.clone().disconnect());
+        assert!(poll!(disconnect.as_mut()).is_pending());
+
+        // A TTL check that saw the pool open (e.g. on another worker thread) takes the idle
+        // connection before the recycler does, and spawns its disconnect. `exist` stays 1
+        // until that disconnect completes.
+        run_ttl_check(&pool);
+        assert_eq!(ex_field!(pool, available).len(), 0);
+        assert_eq!(ex_field!(pool, exist), 1);
+
+        // The recycler runs first and waits for `exist` to reach 0,
+        // then the spawned disconnect lowers `exist`.
+        timeout(Duration::from_secs(5), disconnect)
+            .await
+            .expect("Pool::disconnect did not complete")?;
+        assert_eq!(ex_field!(pool, exist), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_wake_get_conn_if_ttl_check_drops_idle_connection() -> super::Result<()> {
+        let pool = pool_with_one_idle_connection().await?;
+
+        // The TTL check takes the only connection. `exist` stays at `max`
+        // until the spawned disconnect completes.
+        run_ttl_check(&pool);
+        assert_eq!(ex_field!(pool, exist), 1);
+
+        // So `get_conn` waits for a free slot.
+        let mut get_conn = pin!(pool.get_conn());
+        assert!(poll!(get_conn.as_mut()).is_pending());
+        assert_eq!(ex_field!(pool, waiting).len(), 1);
+
+        let conn = timeout(Duration::from_secs(5), get_conn)
+            .await
+            .expect("GetConn was not woken up")?;
+        drop(conn);
+        pool.disconnect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn should_not_panic_if_ttl_check_drops_idle_connection_while_pool_is_dropped(
+    ) -> super::Result<()> {
+        let pool = pool_with_one_idle_connection().await?;
+        let inner = pool.inner.clone();
+        let ttl_check = TtlCheckInterval::new(pool.opts.pool_opts().clone(), inner.clone());
+
+        // Dropping the last `Pool` handle lets the recycler finish without `disconnect`.
+        drop(pool);
+
+        // A TTL check takes the idle connection before the recycler does, and spawns its
+        // disconnect. `exist` stays 1 until that disconnect completes.
+        ttl_check.check_ttl();
+        assert_eq!(inner.exchange.lock().unwrap().exist, 1);
+
+        // The recycler runs first, then the spawned disconnect lowers `exist`.
+        timeout(Duration::from_secs(5), async {
+            while !inner.closed.load(Ordering::Acquire) {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("the recycler did not finish");
+        assert!(!inner.exchange.is_poisoned(), "the recycler panicked");
+        assert_eq!(inner.exchange.lock().unwrap().exist, 0);
+        Ok(())
     }
 
     #[cfg(feature = "nightly")]
