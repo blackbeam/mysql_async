@@ -20,7 +20,7 @@ use std::{
     future::Future,
     str::FromStr,
     sync::{atomic, Arc, Mutex},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -81,6 +81,8 @@ struct Exchange {
     exist: usize,
     // only used to spawn the recycler the first time we're in async context
     recycler: Option<(mpsc::UnboundedReceiver<Option<Conn>>, PoolOpts)>,
+    // registered by the recycler of a closing pool, that waits for `exist` to reach zero
+    recycler_waker: Option<Waker>,
 }
 
 impl Exchange {
@@ -100,6 +102,20 @@ impl Exchange {
             {
                 tokio::spawn(TtlCheckInterval::new(pool_opts, inner.clone()));
             }
+        }
+    }
+
+    /// Lowers `exist` for a connection that is gone without passing through the recycler.
+    fn release_slot(&mut self, metrics: &Metrics) {
+        self.exist -= 1;
+        metrics
+            .connection_count
+            .store(self.exist, atomic::Ordering::Relaxed);
+        // we just enabled the creation of a new connection!
+        self.waiting.wake();
+        // the recycler of a closing pool waits for `exist` to reach zero
+        if let Some(waker) = self.recycler_waker.take() {
+            waker.wake();
         }
     }
 }
@@ -170,6 +186,7 @@ impl Pool {
                     waiting: Waitlist::new(metrics),
                     exist: 0,
                     recycler: Some((rx, pool_opts)),
+                    recycler_waker: None,
                 }),
             }),
             drop: tx,
@@ -240,17 +257,11 @@ impl Pool {
     /// the total.
     pub(super) fn cancel_connection(&self) {
         let mut exchange = self.inner.exchange.lock().unwrap();
-        exchange.exist -= 1;
         self.inner
             .metrics
             .create_failed
             .fetch_add(1, atomic::Ordering::Relaxed);
-        self.inner
-            .metrics
-            .connection_count
-            .store(exchange.exist, atomic::Ordering::Relaxed);
-        // we just enabled the creation of a new connection!
-        exchange.waiting.wake();
+        exchange.release_slot(&self.inner.metrics);
     }
 
     /// Poll the pool for an available connection.

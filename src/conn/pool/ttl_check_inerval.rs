@@ -77,11 +77,7 @@ impl TtlCheckInterval {
             let inner = self.inner.clone();
             tokio::spawn(idling_conn.conn.disconnect().then(move |_| {
                 let mut exchange = inner.exchange.lock().unwrap();
-                exchange.exist -= 1;
-                inner
-                    .metrics
-                    .connection_count
-                    .store(exchange.exist, Ordering::Relaxed);
+                exchange.release_slot(&inner.metrics);
                 ok::<_, ()>(())
             }));
         }

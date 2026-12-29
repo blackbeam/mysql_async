@@ -246,9 +246,16 @@ impl Future for Recycler {
         // NOTE: we are asserting here that no more connections will ever be returned to
         // us. see the explanation in Pool::poll_new_conn for why this is okay, even during
         // races on .exist
-        let effectively_eof = close && self.inner.exchange.lock().unwrap().exist == 0;
+        //
+        // .exist is also lowered outside of the recycler (see Exchange::release_slot), so we
+        // wait for it to reach zero even on eof (which sets `close`).
+        let effectively_eof = close && {
+            let mut exchange = self.inner.exchange.lock().unwrap();
+            exchange.recycler_waker = Some(cx.waker().clone());
+            exchange.exist == 0
+        };
 
-        if (self.eof || effectively_eof)
+        if effectively_eof
             && self.cleaning.is_empty()
             && self.discard.is_empty()
             && self.reset.is_empty()
