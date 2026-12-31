@@ -360,11 +360,18 @@ impl crate::Conn {
             defs.push(ParseBuf(&packet).parse(())?);
         }
 
+        self.read_metadata_eof().await?;
+
+        Ok(defs)
+    }
+
+    /// Low-level helper, that reads the EOF packet that terminates metadata (if any).
+    pub(crate) async fn read_metadata_eof(&mut self) -> Result<()> {
         if !self.has_capabilities(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
             self.read_packet().await?;
         }
 
-        Ok(defs)
+        Ok(())
     }
 
     /// Helper, that retrieves `Statement` from `StatementLike`.

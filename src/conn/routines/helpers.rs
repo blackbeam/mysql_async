@@ -157,6 +157,8 @@ impl Conn {
                 }
                 .into());
             }
+            // MariaDb omits column definitions, but not the EOF packet.
+            self.read_metadata_eof().await?;
             P::result_set_meta(columns)
         };
         self.set_pending_result(Some(meta))?;
