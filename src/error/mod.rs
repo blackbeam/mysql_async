@@ -171,6 +171,9 @@ pub enum DriverError {
     #[error("Result set has {expected} columns but cached metadata has {actual}.")]
     MetadataCountMismatch { expected: usize, actual: usize },
 
+    #[error("The server did not open a cursor for this statement.")]
+    CursorNotOpened,
+
     #[error("Bad compressed packet header.")]
     BadCompressedPacketHeader,
 

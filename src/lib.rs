@@ -606,6 +606,9 @@ pub use self::queryable::{BinaryProtocol, TextProtocol};
 pub use self::queryable::stmt::Statement;
 
 #[doc(inline)]
+pub use self::queryable::cursor::Cursor;
+
+#[doc(inline)]
 pub use self::conn::pool::Metrics;
 
 #[doc(inline)]

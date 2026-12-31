@@ -518,6 +518,10 @@ impl Conn {
         self.inner.status
     }
 
+    pub(crate) fn set_status(&mut self, status: StatusFlags) {
+        self.inner.status = status;
+    }
+
     pub(crate) async fn routine<'a, F, T>(&mut self, f: F) -> crate::Result<T>
     where
         F: Routine<T> + 'a,

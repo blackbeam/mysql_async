@@ -11,7 +11,7 @@ use futures_util::FutureExt;
 use mysql_common::{
     io::ParseBuf,
     named_params::ParsedNamedParams,
-    packets::{ComStmtClose, StmtPacket},
+    packets::{ComStmtClose, OkPacketDeserializer, OldEofPacket, StmtPacket},
 };
 
 use std::{borrow::Cow, fmt, sync::Arc};
@@ -361,7 +361,11 @@ impl crate::Conn {
         }
 
         if !self.has_capabilities(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
-            self.read_packet().await?;
+            let packet = self.read_packet().await?;
+            let eof = ParseBuf(&packet)
+                .parse::<OkPacketDeserializer<OldEofPacket>>(self.capabilities())?
+                .into_inner();
+            self.set_status(eof.status_flags());
         }
 
         Ok(defs)

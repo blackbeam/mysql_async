@@ -34,6 +34,7 @@ use crate::{
     BoxFuture, Column, Conn, Connection, Params, ResultSetStream, Row,
 };
 
+pub mod cursor;
 pub mod query_result;
 pub mod stmt;
 pub mod transaction;
