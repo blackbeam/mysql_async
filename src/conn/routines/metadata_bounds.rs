@@ -492,65 +492,81 @@ async fn regular_packet_limit_still_applies() {
     }
 }
 
-/// Scenario: ordinary binary results refresh then skip MariaDB column metadata, with either EOF mode.
+/// Scenario: ordinary binary results refresh then skip MariaDB column metadata.
 /// Guarantees: bounded metadata remains compatible and the cache/result share one column array.
 #[tokio::test]
 async fn prepared_results_share_validated_cached_metadata() {
     let def = definition(b"updated");
-    for deprecate_eof in [false, true] {
-        let (mut conn, mut peer) = pair(
-            OptsBuilder::default()
-                .max_metadata_count(Some(1))
-                .max_metadata_bytes(Some(def.len())),
-        )
-        .await;
-        conn.inner
-            .mariadb_capabilities
-            .insert(MariadbCapabilities::MARIADB_CLIENT_CACHE_METADATA);
-        conn.inner
-            .capabilities
-            .set(CapabilityFlags::CLIENT_DEPRECATE_EOF, deprecate_eof);
-        deadline(async {
-            tokio::join!(
-                async {
-                    let stmt = conn.prep("SELECT 42").await.unwrap();
-                    for _ in 0..2 {
-                        let result = conn.exec_iter(&stmt, ()).await.unwrap();
-                        assert!(Arc::ptr_eq(&stmt.columns(), &result.columns().unwrap()));
-                        assert_eq!(result.columns_ref()[0].name_ref(), b"updated");
-                        assert_eq!(result.collect_and_drop::<(i32,)>().await.unwrap(), [(42,)]);
-                    }
-                    conn.inner.disconnected = true;
-                },
-                async {
-                    request(&mut peer).await;
-                    packet(&mut peer, &prepared(0, 1), 1).await;
-                    packet(&mut peer, &definition(b"old"), 2).await;
-                    if !deprecate_eof {
-                        packet(&mut peer, EOF, 3).await;
-                    }
-                    for present in [true, false] {
-                        assert_eq!(request(&mut peer).await[0], Command::COM_STMT_EXECUTE as u8);
-                        packet(&mut peer, &[1, u8::from(present)], 1).await;
-                        let mut seq = if present {
-                            packet(&mut peer, &def, 2).await;
-                            3
-                        } else {
-                            2
-                        };
-                        if !deprecate_eof {
-                            packet(&mut peer, EOF, seq).await;
-                            seq += 1;
-                        }
-                        packet(&mut peer, &[0, 0, 42, 0, 0, 0], seq).await;
-                        let last = if deprecate_eof { OK_EOF } else { EOF };
-                        packet(&mut peer, last, seq + 1).await;
-                    }
+    let (mut conn, mut peer) = pair(
+        OptsBuilder::default()
+            .max_metadata_count(Some(1))
+            .max_metadata_bytes(Some(def.len())),
+    )
+    .await;
+    conn.inner
+        .mariadb_capabilities
+        .insert(MariadbCapabilities::MARIADB_CLIENT_CACHE_METADATA);
+    deadline(async {
+        tokio::join!(
+            async {
+                let stmt = conn.prep("SELECT 42").await.unwrap();
+                for _ in 0..2 {
+                    let result = conn.exec_iter(&stmt, ()).await.unwrap();
+                    assert!(Arc::ptr_eq(&stmt.columns(), &result.columns().unwrap()));
+                    assert_eq!(result.columns_ref()[0].name_ref(), b"updated");
+                    assert_eq!(result.collect_and_drop::<(i32,)>().await.unwrap(), [(42,)]);
                 }
-            );
+                conn.inner.disconnected = true;
+            },
+            async {
+                request(&mut peer).await;
+                packet(&mut peer, &prepared(0, 1), 1).await;
+                packet(&mut peer, &definition(b"old"), 2).await;
+                for present in [true, false] {
+                    assert_eq!(request(&mut peer).await[0], Command::COM_STMT_EXECUTE as u8);
+                    packet(&mut peer, &[1, u8::from(present)], 1).await;
+                    let seq = if present {
+                        packet(&mut peer, &def, 2).await;
+                        3
+                    } else {
+                        2
+                    };
+                    packet(&mut peer, &[0, 0, 42, 0, 0, 0], seq).await;
+                    packet(&mut peer, OK_EOF, seq + 1).await;
+                }
+            }
+        );
+    })
+    .await;
+}
+
+/// Scenario: MariaDB skips column metadata without `CLIENT_DEPRECATE_EOF`.
+/// Guarantees: the metadata EOF isn't taken for the end of the rows.
+#[tokio::test]
+async fn skipped_metadata_is_followed_by_eof() {
+    let (mut conn, mut peer) = pair(OptsBuilder::default()).await;
+    conn.inner
+        .capabilities
+        .remove(CapabilityFlags::CLIENT_DEPRECATE_EOF);
+    conn.inner
+        .mariadb_capabilities
+        .insert(MariadbCapabilities::MARIADB_CLIENT_CACHE_METADATA);
+    let inner = StmtInner::from_payload(&prepared(0, 1), conn.id(), Arc::from(&b""[..]))
+        .unwrap()
+        .with_columns(vec![Column::new(ColumnType::MYSQL_TYPE_LONG)]);
+    let stmt = Statement::new(Arc::new(inner), Vec::new());
+    let (rows, ()) = deadline(async {
+        tokio::join!(conn.exec::<i32, _, _>(&stmt, ()), async {
+            request(&mut peer).await;
+            packet(&mut peer, &[1, 0], 1).await;
+            packet(&mut peer, EOF, 2).await;
+            packet(&mut peer, &[0, 0, 42, 0, 0, 0], 3).await;
+            packet(&mut peer, EOF, 4).await;
         })
-        .await;
-    }
+    })
+    .await;
+    assert_eq!(rows.unwrap(), [42]);
+    conn.inner.disconnected = true;
 }
 
 /// Scenario: skipped metadata advertises an excessive or inconsistent column count.
