@@ -540,6 +540,35 @@ async fn prepared_results_share_validated_cached_metadata() {
     .await;
 }
 
+/// Scenario: MariaDB skips column metadata without `CLIENT_DEPRECATE_EOF`.
+/// Guarantees: the metadata EOF isn't taken for the end of the rows.
+#[tokio::test]
+async fn skipped_metadata_is_followed_by_eof() {
+    let (mut conn, mut peer) = pair(OptsBuilder::default()).await;
+    conn.inner
+        .capabilities
+        .remove(CapabilityFlags::CLIENT_DEPRECATE_EOF);
+    conn.inner
+        .mariadb_capabilities
+        .insert(MariadbCapabilities::MARIADB_CLIENT_CACHE_METADATA);
+    let inner = StmtInner::from_payload(&prepared(0, 1), conn.id(), Arc::from(&b""[..]))
+        .unwrap()
+        .with_columns(vec![Column::new(ColumnType::MYSQL_TYPE_LONG)]);
+    let stmt = Statement::new(Arc::new(inner), Vec::new());
+    let (rows, ()) = deadline(async {
+        tokio::join!(conn.exec::<i32, _, _>(&stmt, ()), async {
+            request(&mut peer).await;
+            packet(&mut peer, &[1, 0], 1).await;
+            packet(&mut peer, EOF, 2).await;
+            packet(&mut peer, &[0, 0, 42, 0, 0, 0], 3).await;
+            packet(&mut peer, EOF, 4).await;
+        })
+    })
+    .await;
+    assert_eq!(rows.unwrap(), [42]);
+    conn.inner.disconnected = true;
+}
+
 /// Scenario: skipped metadata advertises an excessive or inconsistent column count.
 /// Guarantees: caching cannot bypass the count limit or pass mismatched columns to row parsing.
 #[tokio::test]
